@@ -47,16 +47,6 @@ enum class SbCategory(val key: String, val label: String, val description: Strin
     }
 }
 
-val ACCENTS = listOf(
-    0xFFFF0033 to "Red",
-    0xFF3EA6FF to "Blue",
-    0xFF2BA640 to "Green",
-    0xFFFFA000 to "Amber",
-    0xFFAB47BC to "Purple",
-    0xFF00BFA5 to "Teal",
-    0xFFF0307E to "Pink",
-)
-
 @Immutable
 data class AppSettings(
     // Appearance
@@ -88,6 +78,8 @@ data class AppSettings(
     val blockedKeywords: Set<String> = emptySet(),
     /** Videos the user disliked (kept on the device; sent to YouTube too when signed in). */
     val dislikedVideos: Set<String> = emptySet(),
+    /** Videos marked "Not interested": kept out of every feed. */
+    val notInterested: Set<String> = emptySet(),
     // Player
     val qualityWifi: Int = 0,
     val qualityMobile: Int = 480,
@@ -112,11 +104,12 @@ data class AppSettings(
     val captionScale: Float = 1f,
     val captionBackground: Boolean = true,
     val seekbarThumbnails: Boolean = true,
+    val progressWhenHidden: Boolean = true,
     val seekbarChapters: Boolean = true,
     val rotateToFullscreen: Boolean = true,
     val controlsTimeoutSec: Int = 3,
     val showTitleInPlayer: Boolean = true,
-    val miniPlayerStyle: String = "classic",
+    val miniPlayerStyle: String = "youtube",
     // Swipe controls
     val swipeBrightness: Boolean = true,
     val swipeVolume: Boolean = true,
@@ -188,6 +181,7 @@ object K {
     val hideChapters = booleanPreferencesKey("hide_chapters")
     val blockedKeywords = stringSetPreferencesKey("blocked_keywords")
     val dislikedVideos = stringSetPreferencesKey("disliked_videos")
+    val notInterested = stringSetPreferencesKey("not_interested")
     val qualityWifi = intPreferencesKey("quality_wifi")
     val qualityMobile = intPreferencesKey("quality_mobile")
     val rememberQuality = booleanPreferencesKey("remember_quality")
@@ -211,6 +205,7 @@ object K {
     val captionScale = floatPreferencesKey("caption_scale")
     val captionBackground = booleanPreferencesKey("caption_background")
     val seekbarThumbnails = booleanPreferencesKey("seekbar_thumbnails")
+    val progressWhenHidden = booleanPreferencesKey("progress_when_hidden")
     val seekbarChapters = booleanPreferencesKey("seekbar_chapters")
     val rotateToFullscreen = booleanPreferencesKey("rotate_fullscreen")
     val controlsTimeoutSec = intPreferencesKey("controls_timeout")
@@ -291,6 +286,7 @@ fun Preferences.toSettings(): AppSettings {
         hideChapters = this[K.hideChapters] ?: d.hideChapters,
         blockedKeywords = this[K.blockedKeywords] ?: d.blockedKeywords,
         dislikedVideos = this[K.dislikedVideos] ?: d.dislikedVideos,
+        notInterested = this[K.notInterested] ?: d.notInterested,
         qualityWifi = this[K.qualityWifi] ?: d.qualityWifi,
         qualityMobile = this[K.qualityMobile] ?: d.qualityMobile,
         rememberQuality = this[K.rememberQuality] ?: d.rememberQuality,
@@ -314,6 +310,7 @@ fun Preferences.toSettings(): AppSettings {
         captionScale = this[K.captionScale] ?: d.captionScale,
         captionBackground = this[K.captionBackground] ?: d.captionBackground,
         seekbarThumbnails = this[K.seekbarThumbnails] ?: d.seekbarThumbnails,
+        progressWhenHidden = this[K.progressWhenHidden] ?: d.progressWhenHidden,
         seekbarChapters = this[K.seekbarChapters] ?: d.seekbarChapters,
         rotateToFullscreen = this[K.rotateToFullscreen] ?: d.rotateToFullscreen,
         controlsTimeoutSec = this[K.controlsTimeoutSec] ?: d.controlsTimeoutSec,

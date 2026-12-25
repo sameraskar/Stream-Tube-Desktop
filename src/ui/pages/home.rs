@@ -36,6 +36,28 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     fresh
 }
 
+/// What identifies an item in the feed, so the same video, channel or playlist
+/// isn't shown twice.
+fn item_key(i: &Item) -> (u8, &str) {
+    match i {
+        Item::Video(v) => (0, v.id.as_str()),
+        Item::Channel(c) => (1, c.id.as_str()),
+        Item::Playlist(p) => (2, p.id.as_str()),
+    }
+}
+
+/// Keeps the first of each item, and drops any already in `shown`. YouTube's
+/// next pages often repeat videos from earlier ones, and a feed mixed from
+/// several sources can hold the same video twice.
+fn unique(items: Vec<Item>, shown: &[Item]) -> Vec<Item> {
+    let mut seen: std::collections::HashSet<(u8, String)> =
+        shown.iter().map(|i| { let (k, id) = item_key(i); (k, id.to_owned()) }).collect();
+    items
+        .into_iter()
+        .filter(|i| { let (k, id) = item_key(i); id.is_empty() || seen.insert((k, id.to_owned())) })
+        .collect()
+}
+
 /// Where the home feed comes from, so a cached feed is only shown for the same source.
 fn feed_source() -> &'static str {
     if crate::api::web::connected() {
@@ -160,6 +182,7 @@ pub struct HomePage {
     rows: Arc<Vec<FeedRow>>,
     row_size: (Pixels, Pixels),
     serial: u64,
+    feed_hidden: bool,
     /// redraws the music mode button when the mode changes elsewhere
     _music: Subscription,
 }
@@ -258,6 +281,7 @@ impl HomePage {
             rows: Arc::default(),
             row_size: (px(0.), px(0.)),
             serial: 0,
+            feed_hidden: false,
             _music: cx.observe_global::<crate::ui::music::MusicMode>(|this, cx| {
                 if this.chip == MUSIC_CHIP {
                     cx.notify();
@@ -277,11 +301,16 @@ impl HomePage {
         self.serial += 1;
         let serial = self.serial;
         let chip = self.chip;
+        self.feed_hidden = chip == 0 && store::settings_snapshot().hide_home_feed;
+        if self.feed_hidden {
+            cx.notify();
+            return;
+        }
         // at startup, show the last feed right away instead of a spinner
         let mut from_cache = false;
         if chip == 0 && !crate::incognito::active() && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if let Some(items) = cached_home() {
-                self.items = Load::Ready(Arc::new(items));
+                self.items = Load::Ready(Arc::new(unique(items, &[])));
                 from_cache = true;
             }
         }
@@ -401,6 +430,7 @@ impl HomePage {
                 crate::perf::mark("home feed fetched");
                 match res {
                     Ok((items, cont)) => {
+                        let items = unique(items, &[]);
                         if chip == 0 && !items.is_empty() {
                             save_home(&items);
                         }
@@ -460,7 +490,8 @@ impl HomePage {
                 this.loading_more = false;
                 if let Ok(p) = res {
                     if let Some(items) = this.items.ready_mut() {
-                        Arc::make_mut(items).extend(p.items);
+                        let more = unique(p.items, items);
+                        Arc::make_mut(items).extend(more);
                     }
                     this.continuation = p.continuation;
                 } else {
@@ -509,9 +540,12 @@ impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
+        if self.feed_hidden != (self.chip == 0 && s.hide_home_feed) {
+            self.load(cx);
+        }
         let rem = window.rem_size();
         let width = content_width(cx);
-        let (columns, card_width) = grid_columns(width, 300.0, rem);
+        let (columns, card_width) = grid_columns(width, 340.0, rem);
         let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
@@ -566,6 +600,7 @@ impl Render for HomePage {
             div().absolute().inset_0().px_6().pt_2().pb_24().child(content).into_any_element()
         };
         let body: AnyElement = match &self.items {
+            _ if self.feed_hidden => div().into_any_element(),
             Load::Loading => message(spinner(cx).into_any_element()),
             Load::Error(e) => message(error_state(e, cx).into_any_element()),
             Load::Ready(items) => {
@@ -599,5 +634,32 @@ impl Render for HomePage {
             .flex_col()
             .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{item_key, unique};
+    use crate::api::types::{Item, VideoItem};
+
+    fn video(id: &str) -> Item {
+        Item::Video(VideoItem { id: id.into(), ..Default::default() })
+    }
+
+    fn ids(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| item_key(i).1).collect()
+    }
+
+    #[test]
+    fn unique_drops_repeats_within_and_across_pages() {
+        let first = unique(vec![video("a"), video("b"), video("a")], &[]);
+        assert_eq!(ids(&first), ["a", "b"]);
+        let next = unique(vec![video("b"), video("c"), video("c")], &first);
+        assert_eq!(ids(&next), ["c"]);
+    }
+
+    #[test]
+    fn unique_keeps_items_without_an_id() {
+        assert_eq!(unique(vec![video(""), video("")], &[]).len(), 2);
     }
 }

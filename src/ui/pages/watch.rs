@@ -30,6 +30,7 @@ struct LiveChat {
 }
 
 const CHAT_KEEP: usize = 250;
+const MAX_RELATED_PAGES: u8 = 12;
 
 /// A comment or reply being written (the Shorts panel uses it too).
 pub(crate) struct CommentDraft {
@@ -44,21 +45,26 @@ pub struct WatchPage {
     id: String,
     player: Entity<Player>,
     playlist_id: Option<String>,
-    info: Load<WatchInfo>,
+    info: Load<Arc<WatchInfo>>,
     votes: Option<Votes>,
     /// the like state when the counts were fetched, already part of them
     counted_rating: i8,
     /// the like or dislike just clicked and a count of clicks, for its animation
     rating_pop: (i8, u64),
     desc_expanded: bool,
-    comments: Option<Load<CommentPage>>,
+    comments: Option<Load<Arc<CommentPage>>>,
     comments_more_loading: bool,
     comments_generation: u64,
+    comment_layout: std::rc::Rc<std::cell::RefCell<CommentLayoutCache>>,
     comment_draft: Option<CommentDraft>,
     sending_reactions: HashSet<String>,
     comment_sort_new: bool,
     /// "Timed" view: comments that mention a timestamp, shown once playback reaches it
     comment_timed: bool,
+    /// narrow window: the comments are folded into a card above Up Next until opened (#505)
+    comments_open: bool,
+    /// the last layout was one column
+    narrow: bool,
     /// While the timed view is open: refreshes it as playback moves and loads more
     /// comments to find timestamped ones. Dropped (stopped) when the view closes.
     timed_ticker: Option<Task<()>>,
@@ -66,6 +72,8 @@ pub struct WatchPage {
     timed_shown: usize,
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
     related_more_loading: bool,
+    related_pages: u8,
+    last_auto_load_offset: Option<f32>,
     scroll: ScrollHandle,
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
@@ -84,6 +92,48 @@ pub struct WatchPage {
 
 /// The chapters panel beside the player is open (toggled from the player's
 /// chapter title or the description; closed again for each new video).
+#[derive(Default)]
+struct CommentLayoutCache {
+    generation: u64,
+    list_top: Option<f32>,
+    heights: Vec<f32>,
+}
+fn comment_window(count: usize, heights: &[f32], list_top: Option<f32>, vp_top: f32, vp_bottom: f32) -> (usize, usize, f32, f32) {
+    const EST_COMMENT_H: f32 = 110.0;
+    const COMMENT_OVERSCAN: f32 = 800.0;
+    if count == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    let Some(top0) = list_top.filter(|_| vp_bottom > vp_top) else {
+        let end = count.min(24);
+        let bottom_h: f32 = (end..count).map(|i| heights.get(i).copied().filter(|&h| h > 0.0).unwrap_or(EST_COMMENT_H)).sum();
+        return (0, end, 0.0, bottom_h);
+    };
+    let min_y = vp_top - COMMENT_OVERSCAN;
+    let max_y = vp_bottom + COMMENT_OVERSCAN;
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut top_h = 0.0f32;
+    let mut bottom_h = 0.0f32;
+    let mut y = top0;
+    let mut in_view = false;
+    for i in 0..count {
+        let h = heights.get(i).copied().filter(|&v| v > 0.0).unwrap_or(EST_COMMENT_H);
+        let y_end = y + h;
+        if !in_view && y_end < min_y {
+            top_h += h;
+            start = i + 1;
+            end = start;
+        } else if y <= max_y {
+            in_view = true;
+            end = i + 1;
+        } else {
+            bottom_h += h;
+        }
+        y = y_end;
+    }
+    (start, end, top_h, bottom_h)
+}
 static CHAPTERS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn toggle_chapters(cx: &mut App) {
@@ -106,6 +156,31 @@ fn jump_to(t: f64, window: &mut Window, cx: &mut App) {
 }
 
 impl WatchPage {
+    pub(crate) fn scroll_to(&self, y: Pixels) {
+        self.scroll.set_offset(point(px(0.), y));
+    }
+
+    /// Live tests: (one column, comments open, comments loaded, related loaded).
+    #[cfg(test)]
+    pub(crate) fn narrow_state(&self) -> (bool, bool, usize, usize) {
+        let comments = match &self.comments { Some(Load::Ready(c)) => c.comments.len(), _ => 0 };
+        (self.narrow, self.comments_open, comments, self.info.ready().map(|w| w.related.len()).unwrap_or(0))
+    }
+
+    /// Live tests: scrolls the page to its bottom.
+    #[cfg(test)]
+    pub(crate) fn scroll_to_bottom(&self) {
+        let max = self.scroll.max_offset();
+        self.scroll.set_offset(point(px(0.), -max.y));
+    }
+
+    /// Live tests: the chat list's viewport and how far it can scroll, once it has messages.
+    #[cfg(test)]
+    pub(crate) fn chat_layout(&self) -> Option<(Bounds<Pixels>, Point<Pixels>, usize, Pixels)> {
+        let chat = self.chat.as_ref()?;
+        (!chat.messages.is_empty()).then(|| (chat.scroll.bounds(), chat.scroll.max_offset(), chat.messages.len(), chat.scroll.offset().y))
+    }
+
     pub fn new(id: String, playlist_id: Option<String>, start: Option<f64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let pl = player(cx);
         let sub = cx.subscribe(&pl, |this: &mut Self, _, ev: &PlayerEvent, cx| {
@@ -175,14 +250,19 @@ impl WatchPage {
             comments: None,
             comments_more_loading: false,
             comments_generation: 0,
+            comment_layout: Default::default(),
             comment_draft: None,
             sending_reactions: HashSet::new(),
             comment_sort_new: false,
             comment_timed: false,
+            comments_open: false,
+            narrow: false,
             timed_ticker: None,
             timed_shown: 0,
             replies: HashMap::new(),
             related_more_loading: false,
+            related_pages: 0,
+            last_auto_load_offset: None,
             scroll: ScrollHandle::new(),
             local_playlist,
             queue_scroll,
@@ -385,7 +465,7 @@ impl WatchPage {
             .border_1()
             .border_color(p.border)
             .overflow_hidden()
-            .when(!chat.hidden, |d| d.when_some(height, |d, h| d.h(h)))
+            .when(!chat.hidden, |d| d.when_some(height, |d, h| d.flex_none().h(h)))
             .child(header);
         if chat.hidden {
             return Some(panel.into_any_element());
@@ -471,7 +551,11 @@ impl WatchPage {
                     }
                 })))
             });
-        panel = panel.child(nested_scroll("chat-wrap", list)).child(input_row);
+        // Beside the player the panel is as tall as it, so the wrapper must take the room
+        // left between the header and the input (flex, shrinkable): as a plain block it
+        // grew to every message, the list never scrolled and pushed the input away (#529).
+        let wrap = nested_scroll("chat-wrap", list).when(height.is_some(), |d| d.flex().flex_col().flex_1().min_h_0());
+        panel = panel.child(wrap).child(input_row);
         Some(panel.into_any_element())
     }
 
@@ -556,7 +640,7 @@ impl WatchPage {
                             crate::ui::music::note_playlist_title(&pid, &list.title, cx);
                         }
                         crate::ui::app::remember_title(&w.id, &w.title);
-                        this.info = Load::Ready(w);
+                        this.info = Load::Ready(Arc::new(w));
                         if has_chat {
                             this.start_chat(cx);
                         }
@@ -674,6 +758,7 @@ impl WatchPage {
                 match (res, append) {
                     (Ok(page), true) => {
                         if let Some(Load::Ready(c)) = this.comments.as_mut() {
+                            let c = Arc::make_mut(c);
                             c.comments.extend(page.comments);
                             c.continuation = page.continuation;
                         }
@@ -684,12 +769,12 @@ impl WatchPage {
                                 (page.sort_top_token, page.sort_new_token) = w.comments_sort.clone();
                             }
                         }
-                        this.comments = Some(Load::Ready(page))
+                        this.comments = Some(Load::Ready(Arc::new(page)))
                     }
                     (Err(e), false) => this.comments = Some(Load::Error(e.to_string())),
                     (Err(_), true) => {
                         if let Some(Load::Ready(c)) = this.comments.as_mut() {
-                            c.continuation = None;
+                            Arc::make_mut(c).continuation = None;
                         }
                     }
                 }
@@ -736,10 +821,11 @@ impl WatchPage {
             let _ = this.update(cx, |this, cx| {
                 this.related_more_loading = false;
                 if let (Ok(p), Some(w)) = (res, this.info.ready_mut()) {
+                    let w = Arc::make_mut(w);
                     w.related.extend(p.items);
                     w.related_continuation = p.continuation;
                 } else if let Some(w) = this.info.ready_mut() {
-                    w.related_continuation = None;
+                    Arc::make_mut(w).related_continuation = None;
                 }
                 cx.notify();
             });
@@ -776,6 +862,7 @@ impl WatchPage {
             w.title.clone()
         };
         let v_dl = video_item.clone();
+        let download_state = crate::downloads::video_state(&v_dl.id, cx);
         let v_save = video_item.clone();
         let v_more = video_item.clone();
         let share_id = w.id.clone();
@@ -831,7 +918,7 @@ impl WatchPage {
                                                     .text_color(p.text)
                                                     .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("w-chan-name-{}", w.id)), w.channel.name.clone())),
                                             )
-                                            .when_some(w.channel.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, t| d.child(div().text_xs().text_color(p.text2).child(t))),
+                                            .when_some(w.channel.subscribers_text.clone().filter(|_| !s.hide_subscriber_counts), |d, t| d.child(div().text_xs().text_color(p.text2).child(t))),
                                     ),
                             )
                             .child(div().ml_3().child(subscribe_button("w-sub".into(), &channel, subscribed, cx))),
@@ -914,7 +1001,16 @@ impl WatchPage {
                             .child(pill("w-share", Some("share-2"), "Share", cx).on_click(move |_, _, cx| {
                                 copy_to_clipboard(format!("https://youtu.be/{share_id}"), cx)
                             }))
-                            .child(pill("w-dl", Some("download"), "Download", cx).on_click(move |ev, window, cx| {
+                            .child(pill(
+                                "w-dl",
+                                Some(if download_state == Some(true) { "check" } else { "download" }),
+                                match download_state {
+                                    Some(true) => "Downloaded",
+                                    Some(false) => "Downloading…",
+                                    None => "Download",
+                                },
+                                cx,
+                            ).on_click(move |ev, window, cx| {
                                 open_menu(ev.position(), download_menu_items(&v_dl, ev.position()), window, cx);
                             }))
                             .child(pill("w-save", Some("bookmark"), "Save", cx).on_click(move |_, window, cx| {
@@ -1123,7 +1219,7 @@ impl WatchPage {
                         c.likes = if liked { &c.actions.liked_count } else { &c.actions.unliked_count }.clone();
                     };
                     if let Some(Load::Ready(page)) = this.comments.as_mut() {
-                        page.comments.iter_mut().filter(|c| c.id == id).for_each(update);
+                        Arc::make_mut(page).comments.iter_mut().filter(|c| c.id == id).for_each(update);
                     }
                     for replies in this.replies.values_mut() {
                         if let Load::Ready((list, _)) = replies {
@@ -1315,6 +1411,56 @@ impl WatchPage {
         el
     }
 
+    /// One column (narrow window): the comments as one card, like YouTube's app, so Up
+    /// Next follows the video's details instead of coming after every comment (#505).
+    fn render_comments_card(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        if store::settings_snapshot().hide_comments || (self.comments.is_none() && w.comments_token.is_none()) {
+            return self.render_comments(w, cx);
+        }
+        let ready = match &self.comments {
+            Some(Load::Ready(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let count = ready.as_ref().and_then(|c| c.count_text.clone()).or(w.comment_count_text.clone()).unwrap_or_default();
+        let first = ready.as_ref().and_then(|c| c.comments.first().cloned());
+        div()
+            .id("comments-card")
+            .mt_4()
+            .p_3()
+            .rounded_xl()
+            .bg(p.chip)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(p.text).child(translate("Comments").to_string()))
+                    .child(div().text_sm().text_color(p.text2).child(count.replace(" Comments", "").replace(" comments", "")))
+                    .child(div().flex_1())
+                    .child(icon("chevron-down").size_4().text_color(p.text2)),
+            )
+            .child(match first {
+                Some(c) => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(avatar(c.author_avatar.as_deref(), px(24.), &c.author, cx))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.text).child(c.text.replace('\n', " "))),
+                None => div().text_sm().text_color(p.text2).child(if ready.is_some() { translate("No comments yet") } else { translate("Loading…") }.to_string()),
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.comments_open = true;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     fn render_comments(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         if store::settings_snapshot().hide_comments {
@@ -1362,7 +1508,14 @@ impl WatchPage {
                                 this.load_comments(t.clone(), false, cx);
                             })))
                         }),
-                ),
+                )
+                // one column: fold them back into their card, Up Next is below
+                .when(self.narrow, |d| {
+                    d.child(div().flex_1()).child(icon_button("comments-fold", "chevron-up", cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.comments_open = false;
+                        cx.notify();
+                    })))
+                }),
         );
         if let Some(editor) = self.comment_editor(None, cx) {
             col = col.child(editor);
@@ -1440,9 +1593,66 @@ impl WatchPage {
                 );
             }
         } else {
-            for c in &data.comments {
-                col = col.child(self.render_comment(c, false, cx));
+            let count = data.comments.len();
+            let vp = self.scroll.bounds();
+            let vp_top: f32 = vp.origin.y.into();
+            let vp_bottom = vp_top + f32::from(vp.size.height);
+            let (start, end, top_h, bottom_h) = {
+                let mut cache = self.comment_layout.borrow_mut();
+                if cache.generation != self.comments_generation || cache.heights.len() > count {
+                    cache.generation = self.comments_generation;
+                    cache.list_top = None;
+                    cache.heights.clear();
+                }
+                if cache.heights.len() < count {
+                    cache.heights.resize(count, 0.0);
+                }
+                comment_window(count, &cache.heights, cache.list_top, vp_top, vp_bottom)
+            };
+            let list_cache = self.comment_layout.clone();
+            let generation = self.comments_generation;
+            let mut list_col = div().flex().flex_col().relative().child(
+                canvas(
+                    move |b, _, _| {
+                        let mut c = list_cache.borrow_mut();
+                        if c.generation == generation {
+                            c.list_top = Some(b.origin.y.into());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+            if top_h > 0.0 {
+                list_col = list_col.child(div().h(px(top_h)));
             }
+            for i in start..end {
+                let item_cache = self.comment_layout.clone();
+                list_col = list_col.child(
+                    div()
+                        .relative()
+                        .pb_6()
+                        .child(self.render_comment(&data.comments[i], false, cx))
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    let mut c = item_cache.borrow_mut();
+                                    if c.generation == generation && i < c.heights.len() {
+                                        c.heights[i] = b.size.height.into();
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        ),
+                );
+            }
+            if bottom_h > 0.0 {
+                list_col = list_col.child(div().h(px(bottom_h)));
+            }
+            col = col.child(list_col);
         }
         if data.continuation.is_some() && self.comments_more_loading {
             col = col.child(spinner(cx));
@@ -2011,18 +2221,29 @@ impl Render for WatchPage {
         let settings = store::settings_snapshot();
         let theater = settings.theater_mode;
         // infinite scroll: comments, then related
-        if near_bottom(&self.scroll, 600.0) {
-            if let Some(Load::Ready(c)) = &self.comments {
+        let offset: f32 = self.scroll.offset().y.into();
+        let scrolled_since_load = self.last_auto_load_offset.is_none_or(|y| (offset - y).abs() > 80.0);
+        if scrolled_since_load && near_bottom(&self.scroll, 600.0) {
+            // folded comments don't load more: Up Next is what's at the bottom then
+            let comments_shown = !self.narrow || self.comments_open;
+            let mut started = false;
+            if let (Some(Load::Ready(c)), true) = (&self.comments, comments_shown) {
                 if let (Some(tok), false) = (c.continuation.clone(), self.comments_more_loading) {
                     self.comments_more_loading = true;
+                    started = true;
                     let t = tok.clone();
                     cx.defer_in_entity(move |this, cx| this.load_comments(t, true, cx));
                 }
             }
             let has_rel = self.info.ready().map(|w| w.related_continuation.is_some()).unwrap_or(false);
-            if has_rel && !self.related_more_loading {
+            if has_rel && !self.related_more_loading && self.related_pages < MAX_RELATED_PAGES {
                 self.related_more_loading = true;
+                self.related_pages += 1;
+                started = true;
                 cx.defer_in_entity(|this, cx| this.load_more_related(cx));
+            }
+            if started {
+                self.last_auto_load_offset = Some(offset);
             }
         }
         if ui.fullscreen {
@@ -2089,6 +2310,7 @@ impl Render for WatchPage {
         let avail = vp.width - px(48.);
         let side_w = px(402.);
         let two_col = avail > px(1000.);
+        self.narrow = !two_col;
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
         let max_primary = ((vp.height - px(56. + 120.)) * (16. / 9.)).max(px(1280.));
@@ -2106,7 +2328,7 @@ impl Render for WatchPage {
         let primary_info: AnyElement = match (&self.info, &info) {
             (_, Some(w)) => {
                 let i = self.render_info(w, cx);
-                let c = self.render_comments(w, cx);
+                let c = if !two_col && !self.comments_open { self.render_comments_card(w, cx) } else { self.render_comments(w, cx) };
                 div().flex().flex_col().child(i).child(c).into_any_element()
             }
             (Load::Error(e), _) => selectable_text("watch-err", tf!("Could not load video details: {0}", e)).py_4().text_color(p.text2).into_any_element(),
@@ -2140,6 +2362,8 @@ impl Render for WatchPage {
             .flex_none()
             .when(theater, |d| d.bg(black()))
             .when(!theater, |d| d.rounded_xl().overflow_hidden())
+            .relative()
+            .child(crate::ui::slot::scroll_probe())
             .when(full_height, |d| d.w_full().h_full())
             .when_some(glow, |d, color| {
                 d.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(90.), spread_radius: px(12.), inset: false }])

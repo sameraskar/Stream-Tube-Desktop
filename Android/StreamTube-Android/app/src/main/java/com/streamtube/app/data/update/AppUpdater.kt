@@ -82,6 +82,12 @@ class AppUpdater(
 
     fun checkForUpdate(manual: Boolean) {
         if (_state.value is UpdateState.Checking || _state.value is UpdateState.Downloading) return
+        // A debug build ("1.2.2-debug", com.streamtube.app.debug) can't update itself: "-debug" reads
+        // as older than the release of the same version, and the release APK installs as a second app.
+        if (BuildConfig.DEBUG) {
+            _state.value = if (manual) UpdateState.Error("Debug builds don't update themselves") else UpdateState.Idle
+            return
+        }
         _state.value = UpdateState.Checking
         scope.launch {
             val result = withContext(Dispatchers.IO) { fetchLatestAndroidRelease() }
@@ -268,6 +274,17 @@ class AppUpdater(
     companion object {
         private const val REPO = "Avaneesh-Inamdar/Stream-Tube-Desktop"
         private val ALLOWED_REPOS = listOf(REPO, "StreamTubeProject/Stream-Tube-Desktop")
+
+        /** Release notes as plain text: GitHub's Markdown without its marks, title and download line. */
+        internal fun plainNotes(markdown: String): String = markdown.lines()
+            .map { it.trim() }
+            .filterNot { it.startsWith("## ") || it.startsWith("Download **") || it.startsWith("|") }
+            .joinToString("\n") { line ->
+                line.replace(Regex("^#+ "), "").replace(Regex("^[-*] "), "• ")
+                    .replace("**", "").replace("`", "")
+                    .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
+            }
+            .replace(Regex("\n{2,}"), "\n").trim()
 
         internal fun extractApkVersion(fileName: String): String? {
             val stem = fileName.removeSuffix(".apk").removeSuffix(".APK")

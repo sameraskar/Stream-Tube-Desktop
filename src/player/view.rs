@@ -1,6 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
-use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN};
+use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN, caption_align_at, caption_align_frac, caption_size_at, caption_size_frac, caption_size_percent};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
 use crate::api::services;
@@ -283,6 +283,44 @@ mod quality_label_tests {
     }
 }
 
+#[cfg(test)]
+mod speed_slider_tests {
+    use super::{chip_label, frac_to_speed, speed_to_frac};
+
+    #[::core::prelude::v1::test]
+    fn slider_ends_are_quarter_and_double_speed() {
+        assert_eq!(frac_to_speed(0.0), 0.25);
+        assert_eq!(frac_to_speed(1.0), 2.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn normal_speed_sits_in_the_middle() {
+        assert_eq!(speed_to_frac(1.0), 0.5);
+        assert_eq!(frac_to_speed(0.5), 1.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn dragging_snaps_to_steps_of_0_05() {
+        assert_eq!(frac_to_speed(0.6), 1.2);
+        assert_eq!(frac_to_speed(0.25), 0.65);
+        for s in [0.25, 0.65, 0.95, 1.25, 1.5, 2.0] {
+            assert_eq!(frac_to_speed(speed_to_frac(s)), s);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn speeds_above_the_slider_pin_the_thumb_to_the_end() {
+        assert_eq!(speed_to_frac(3.0), 1.0);
+        assert_eq!(speed_to_frac(0.1), 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn chips_are_labelled_like_youtube() {
+        let labels: Vec<_> = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0].iter().map(|&s| chip_label(s)).collect();
+        assert_eq!(labels, ["1.0", "1.25", "1.5", "1.75", "2.0", "3.0"]);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Main,
@@ -291,13 +329,21 @@ enum Menu {
     Captions,
     Audio,
     Equalizer,
+    /// brightness and tint (the Picture button on the bar)
+    Picture,
+    /// Picture > Preset effects
+    PicturePresets,
     Aspect,
+    Rotation,
     AudioOnly,
     Ambient,
     Annotations,
     /// Subtitles/CC > Options: how captions look
     CaptionOptions,
     CaptionPick(CapField),
+    CaptionSize,
+    /// Subtitles/CC > Auto-translate: the language YouTube translates captions into
+    CaptionTranslate,
 }
 
 /// One caption look setting, picked from Subtitles/CC > Options (saved with the settings).
@@ -305,7 +351,6 @@ enum Menu {
 enum CapField {
     Font,
     Color,
-    Size,
     Opacity,
     Background,
     BgColor,
@@ -328,11 +373,17 @@ pub struct PlayerView {
     menu_closed_at: std::time::Instant,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     vol_bounds: Rc<Cell<Bounds<Pixels>>>,
+    speed_bounds: Rc<Cell<Bounds<Pixels>>>,
+    cap_bounds: Rc<Cell<Bounds<Pixels>>>,
+    align_bounds: Rc<Cell<Bounds<Pixels>>>,
     hover_frac: Option<f32>,
     drag_seek: Option<f32>,
     /// A press near the seek bar started a seek; the click layer ignores it.
     zone_seek: Option<Instant>,
     drag_vol: bool,
+    drag_speed: bool,
+    drag_cap: Option<u32>,
+    drag_align: Option<&'static str>,
     /// pointer on the volume button/slider: in the narrow (Shorts) frame the slider
     /// only slides out then, like YouTube's
     vol_hover: bool,
@@ -371,10 +422,16 @@ impl PlayerView {
             menu_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             vol_bounds: Rc::new(Cell::new(Bounds::default())),
+            speed_bounds: Rc::new(Cell::new(Bounds::default())),
+            cap_bounds: Rc::new(Cell::new(Bounds::default())),
+            align_bounds: Rc::new(Cell::new(Bounds::default())),
             hover_frac: None,
             drag_seek: None,
             zone_seek: None,
             drag_vol: false,
+            drag_speed: false,
+            drag_cap: None,
+            drag_align: None,
             vol_hover: false,
             last_click: None,
             press: None,
@@ -494,6 +551,37 @@ fn speed_label(s: f64) -> String {
     if (s - 1.0).abs() < 0.001 { translate("Normal").into() } else { format!("{s}") }
 }
 
+/// The slider covers youtube.com's range; faster speeds come from the chips and keys.
+const SLIDER_MIN: f64 = 0.25;
+const SLIDER_MAX: f64 = 2.0;
+const SPEED_CHIPS: [f64; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+
+/// Normal speed sits in the middle: each half of the slider is linear.
+fn speed_to_frac(speed: f64) -> f32 {
+    let speed = speed.clamp(SLIDER_MIN, SLIDER_MAX);
+    let f = if speed <= 1.0 {
+        (speed - SLIDER_MIN) / (1.0 - SLIDER_MIN) * 0.5
+    } else {
+        0.5 + (speed - 1.0) / (SLIDER_MAX - 1.0) * 0.5
+    };
+    f as f32
+}
+
+/// The speed at a point on the slider, in steps of 0.05.
+fn frac_to_speed(f: f32) -> f64 {
+    let f = f as f64;
+    let raw = if f <= 0.5 {
+        SLIDER_MIN + f / 0.5 * (1.0 - SLIDER_MIN)
+    } else {
+        1.0 + (f - 0.5) / 0.5 * (SLIDER_MAX - 1.0)
+    };
+    ((raw * 20.0).round() / 20.0 * 100.0).round() / 100.0
+}
+
+fn chip_label(s: f64) -> String {
+    if s.fract() == 0.0 { format!("{s:.1}") } else { format!("{s}") }
+}
+
 pub(crate) fn mini_player_radius() -> Rems {
     rems(0.75 * crate::ui::thumbnail_corner_scale())
 }
@@ -523,7 +611,10 @@ impl Render for PlayerView {
         let video = pl.video.clone();
         let mpv = pl.mpv();
         let vsize = pl.video_size;
-        let show = self.controls_visible(paused) || mini && self.hovering;
+        // a mini player that went away from under the pointer never hears it leave,
+        // so ask where the pointer is too
+        let pointed = self.hovering && self.root_bounds.get().contains(&window.mouse_position());
+        let show = self.controls_visible(paused) || mini && pointed;
         // like youtube.com, captions move up over the controls while they show
         // and back down when they hide
         let caption_margin = {
@@ -553,6 +644,8 @@ impl Render for PlayerView {
         let auto_trim = pl.auto_crop.trim;
         let short_cover = video.as_ref().filter(|_| ui.shorts && !mini && !self.pip && !audio_only && (pl.loading || frame.is_none()) && error.is_none());
         let picture = frame.clone().filter(|_| !audio_only && short_cover.is_none());
+        // the Picture panel's look: layers over the picture, not a video filter
+        let picture_layers = crate::player::controller::picture_layers(&settings);
         let captions = pl.caption.is_some() && !audio_only;
 
         // ── video surface ──
@@ -619,7 +712,33 @@ impl Render for PlayerView {
                             } else {
                                 bounds
                             };
+                            // Snap to whole device pixels and clip to the picture itself: at a
+                            // fractional edge the GPU blends in the frame's padding (mpv pads its
+                            // width to a multiple of 16), which shows as a flickering 1px line
+                            // around the video, most visible in the small PiP window.
+                            let s = window.scale_factor();
+                            let snap = |b: Bounds<Pixels>| {
+                                let x0 = (f32::from(b.origin.x) * s).round() / s;
+                                let y0 = (f32::from(b.origin.y) * s).round() / s;
+                                let x1 = ((f32::from(b.origin.x) + f32::from(b.size.width)) * s).round() / s;
+                                let y1 = ((f32::from(b.origin.y) + f32::from(b.size.height)) * s).round() / s;
+                                Bounds::new(point(px(x0), px(y0)), size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))))
+                            };
+                            let image = snap(image);
+                            let picture_area = {
+                                let (px_, py_, pw_, ph_) = region.in_frame(layout);
+                                // one device pixel inside the picture, so padding never shows
+                                let inset = 1.0 / s;
+                                Bounds::new(
+                                    bounds.origin + point(px(px_ + inset), px(py_ + inset)),
+                                    size(px((pw_ - 2.0 * inset).max(0.0)), px((ph_ - 2.0 * inset).max(0.0))),
+                                )
+                            };
+                            let clip = snap(clip.intersect(&picture_area));
                             let _ = window.paint_image(clip, image, corners, f, 0, false);
+                            for color in picture_layers {
+                                window.paint_quad(fill(clip, color).corner_radii(corners));
+                            }
                         }
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
@@ -672,6 +791,16 @@ impl Render for PlayerView {
             .overflow_hidden()
             .when(mini, |d| d.rounded_t(radius))
             .when(round_all, |d| d.rounded_xl())
+            // mouse wheel = volume in the mini player and picture-in-picture
+            .when(mini || self.pip, |d| {
+                d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                    if crate::ui::music::scroll_volume_of(ev, &this.player, cx) {
+                        this.player.update(cx, |p, cx| {
+                            p.show_keyboard_feedback(KeyboardFeedback::Volume(p.volume), cx)
+                        });
+                    }
+                }))
+            })
             // the mini player's progress strip is a seek bar: a pointer over it seeks
             .when(self.drag_seek.is_some() || (mini && self.hover_frac.is_some()), |d| d.cursor_pointer())
             .bg(black())
@@ -695,7 +824,7 @@ impl Render for PlayerView {
                 }
                 // PiP: dragging the picture moves the window; in the mini player it
                 // moves the mini player
-                if let Some(origin) = this.pip_press.filter(|_| this.drag_seek.is_none() && !this.drag_vol) {
+                if let Some(origin) = this.pip_press.filter(|_| this.drag_seek.is_none() && !this.drag_vol && !this.drag_speed && this.drag_cap.is_none() && this.drag_align.is_none()) {
                     if (ev.position - origin).magnitude() >= 5. {
                         this.pip_press = None;
                         this.pip_moved = true;
@@ -710,7 +839,7 @@ impl Render for PlayerView {
                 }
                 // a seek or volume drag whose release we missed (something under
                 // the pointer kept it) ends here, where the button was last held
-                if (this.drag_seek.is_some() || this.drag_vol) && ev.pressed_button != Some(MouseButton::Left) {
+                if (this.drag_seek.is_some() || this.drag_vol || this.drag_speed || this.drag_cap.is_some() || this.drag_align.is_some()) && ev.pressed_button != Some(MouseButton::Left) {
                     this.finish_drag(cx);
                 }
                 if let Some(_) = this.drag_seek {
@@ -720,6 +849,23 @@ impl Render for PlayerView {
                 } else if this.drag_vol {
                     let f = Self::frac_in(this.vol_bounds.get(), ev.position.x);
                     this.player.update(cx, |p, _| p.set_volume_live(f as f64 * 100.0));
+                } else if this.drag_speed {
+                    let f = Self::frac_in(this.speed_bounds.get(), ev.position.x);
+                    this.player.update(cx, |p, cx| { p.set_speed_live(frac_to_speed(f)); cx.notify() });
+                } else if this.drag_align.is_some() {
+                    let key = caption_align_at(Self::frac_in(this.align_bounds.get(), ev.position.x));
+                    if this.drag_align != Some(key) {
+                        this.drag_align = Some(key);
+                        this.player.read(cx).set_caption_align_live(key);
+                        cx.notify();
+                    }
+                } else if this.drag_cap.is_some() {
+                    let size = caption_size_at(Self::frac_in(this.cap_bounds.get(), ev.position.x));
+                    if this.drag_cap != Some(size) {
+                        this.drag_cap = Some(size);
+                        this.player.read(cx).set_caption_size_live(size);
+                        cx.notify();
+                    }
                 } else {
                     this.hover_frac = Self::over_seek_bar(this.seek_bounds.get(), ev.position).then(|| Self::frac_in(this.seek_bounds.get(), ev.position.x));
                 }
@@ -757,6 +903,14 @@ impl Render for PlayerView {
                 .id("click-layer")
                 .absolute()
                 .inset_0()
+                .when(settings.video_wheel_volume && !mini && !self.pip, |layer| {
+                    layer.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        if crate::ui::music::scroll_volume_of(ev, &this.player, cx) {
+                            this.player.update(cx, |p, cx| p.show_keyboard_feedback(KeyboardFeedback::Volume(p.volume), cx));
+                            this.poke(cx);
+                        }
+                    }))
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -817,7 +971,7 @@ impl Render for PlayerView {
                         return;
                     }
                     if this.mini {
-                        navigate_to_current(this, window, cx);
+                        return_to_player(&this.player, window, cx);
                         return;
                     }
                     let now = Instant::now();
@@ -1031,21 +1185,46 @@ impl Render for PlayerView {
         if show {
             if !self.mini && !self.pip && store::settings_snapshot().show_player_title {
                 if let Some(v) = &self.player.read(cx).video {
+                    // youtube.com's top bar: a shade fading down from the top edge,
+                    // the title and the channel under it
+                    let big = ui.fullscreen || ui.windowed;
                     root = root.child(
                         div()
                             .absolute()
-                            .top_3()
-                            .left_3()
-                            .max_w(relative(0.65))
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(hsla(0., 0., 0., 0.55))
-                            .text_color(white())
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(v.title.clone()),
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .when(!ui.fullscreen && !ui.windowed && !store::settings_snapshot().theater_mode, |d| d.rounded_t_xl())
+                            .px(if big { px(24.) } else { px(16.) })
+                            .pt(if big { px(18.) } else { px(12.) })
+                            .pb(px(36.))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(hsla(0., 0., 0., 0.6), 0.),
+                                linear_color_stop(hsla(0., 0., 0., 0.), 1.),
+                            ))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .max_w(relative(0.8))
+                                    .text_color(white())
+                                    .text_size(if big { px(22.) } else { px(17.) })
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(v.title.clone()),
+                            )
+                            .when(!v.channel_name.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .max_w(relative(0.8))
+                                        .text_color(hsla(0., 0., 1., 0.8))
+                                        .text_size(if big { px(15.) } else { px(13.) })
+                                        .truncate()
+                                        .child(v.channel_name.clone()),
+                                )
+                            }),
                     );
                 }
             }
@@ -1491,15 +1670,48 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
     items
 }
 
-fn navigate_to_current(this: &mut PlayerView, window: &mut Window, cx: &mut Context<PlayerView>) {
-    if let Some(v) = this.player.read(cx).video.clone() {
-        let route = if v.is_short && !store::settings_snapshot().shorts_in_player {
-            Route::Shorts(Some(v.id))
-        } else {
-            Route::Watch { id: v.id, playlist: None, start: None }
-        };
-        navigate(route, window, cx);
+/// The full player for the video `player` plays: its watch page (or the Shorts
+/// page). From the picture-in-picture window, that window closes and the main
+/// window comes forward with the page.
+fn return_to_player(player: &Entity<Player>, window: &mut Window, cx: &mut App) {
+    let Some(v) = player.read(cx).video.clone() else { return };
+    let route = if v.is_short && !store::settings_snapshot().shorts_in_player {
+        Route::Shorts(Some(v.id))
+    } else {
+        Route::Watch { id: v.id, playlist: None, start: None }
+    };
+    let pip = crate::ui::pip::handle(cx);
+    if pip.is_none_or(|h| h.window_id() != window.window_handle().window_id()) {
+        crate::ui::app::return_to_player_tab(route, player, window, cx);
+        return;
     }
+    let main = crate::ui::pip::main_window(cx);
+    let player = player.clone();
+    crate::ui::pip::close(window, cx);
+    if let Some(main) = main {
+        let _ = main.update(cx, |_, window, cx| {
+            crate::ui::app::restore_window(window);
+            window.activate_window();
+            crate::ui::app::return_to_player_tab(route, &player, window, cx);
+        });
+    }
+}
+
+/// The mini player's expand button at its top left, also in the
+/// picture-in-picture window: back to the full player.
+pub(crate) fn expand_button(player: Entity<Player>) -> impl IntoElement {
+    div()
+        .id("mini-expand")
+        .p_1()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.2)))
+        // turned a quarter: the arrows point top left and bottom right
+        .child(icon("maximize-2").size_5().text_color(white()).with_transformation(Transformation::rotate(percentage(0.25))))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            return_to_player(&player, window, cx);
+        })
 }
 
 /// youtube.com's tooltip on a player button: what it does and its key.
@@ -1667,12 +1879,43 @@ impl PlayerView {
         let pp = self.player.clone();
         let pp2 = self.player.clone();
         let pp3 = self.player.clone();
+        let pp4 = self.player.clone();
+        let (volume, muted) = {
+            let p = self.player.read(cx);
+            (p.volume, p.muted)
+        };
+        let vol_icon = if muted || volume <= 0.0 { "volume-x" } else if volume < 50.0 { "volume-1" } else { "volume-2" };
+        let vol_label = if muted { translate("Muted").to_string() } else { format!("{:.0}%", volume) };
         div()
             .absolute()
             .inset_0()
             .rounded_t(radius)
             .when(show, |d| {
                 d.bg(hsla(0., 0., 0., 0.4))
+                    // volume: click = mute, mouse wheel anywhere on the player = louder/quieter
+                    .child(
+                        div().absolute().bottom_2().left_1().child(
+                            div()
+                                .id("mini-mute")
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1()
+                                .py(px(2.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(0., 0., 1., 0.2)))
+                                .child(icon(vol_icon).size_5().text_color(white()))
+                                .child(div().text_xs().text_color(white()).child(vol_label))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    pp4.update(cx, |p, cx| {
+                                        p.toggle_mute_with_feedback(cx);
+                                        cx.notify()
+                                    })
+                                }),
+                        ),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -1692,7 +1935,7 @@ impl PlayerView {
                                             if let Some(i) = p.queue_pos.filter(|i| *i > 0) {
                                                 p.play_queue_index(i - 1, cx);
                                             } else {
-                                                p.seek_to(0.0);
+                                                p.seek_to_start();
                                             }
                                         })
                                     }),
@@ -1730,19 +1973,7 @@ impl PlayerView {
                             .absolute()
                             .top_1()
                             .left_1()
-                            .child(
-                                div()
-                                    .id("mini-expand")
-                                    .p_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.2)))
-                                    .child(icon("maximize-2").size_5().text_color(white()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        navigate_to_current(this, window, cx);
-                                    })),
-                            ),
+                            .child(expand_button(self.player.clone())),
                     )
                     .child(
                         div().absolute().top_1().right_1().child(
@@ -1755,7 +1986,10 @@ impl PlayerView {
                                 .child(icon("x").size_5().text_color(white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.player.update(cx, |p, cx| p.stop(cx));
+                                    // on the watch page it only closes; the video plays on
+                                    if !crate::ui::slot::dismiss_scroll_mini(cx) {
+                                        this.player.update(cx, |p, cx| p.stop(cx));
+                                    }
                                 })),
                         ),
                     )
@@ -1788,6 +2022,10 @@ impl PlayerView {
         let chapters = pl.chapters.clone();
         let cache = pl.buffered_ranges();
         let caption_on = pl.caption.is_some();
+        let pl_speed = pl.speed;
+        let pl_audio_only = pl.audio_only;
+        let bar_speed_button = store::settings_snapshot().speed_button;
+        let bar_picture_button = store::settings_snapshot().picture_button;
         let has_captions = pl.streams.as_ref().map(|s| !s.captions.is_empty()).unwrap_or(false);
         let storyboard = pl.storyboard.clone();
         let st = store::settings_snapshot();
@@ -2035,21 +2273,26 @@ impl PlayerView {
                 .id("c-live")
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .px_1()
+                .gap_2()
+                .px_2()
+                .py_1()
                 .rounded_md()
-                .when(behind_live, |d| d.cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.15))))
-                .child(div().size_2().rounded_full().bg(if behind_live { hsla(0., 0., 0.75, 1.) } else { rgb(0xff0000).into() }))
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(0., 0., 1., 0.18)))
+                .child(div().size(px(10.)).rounded_full().bg(if behind_live { hsla(0., 0., 0.75, 1.) } else { rgb(0xff0000).into() }))
                 .child(translate("LIVE").to_string())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if behind_live {
-                        this.player.update(cx, |p, cx| {
-                            let end = p.duration;
+                    // to the live edge, the newest second of the broadcast
+                    this.player.update(cx, |p, cx| {
+                        let end = p.duration;
+                        if end > 0.0 && end - p.time > 2.0 {
                             p.seek_to(end);
-                            cx.notify();
-                        });
-                    }
+                        }
+                        cx.notify();
+                    });
                 }))
                 .into_any_element()
         } else {
@@ -2257,21 +2500,65 @@ impl PlayerView {
                 d.child(
                     div().id("c-cc-none").flex().flex_none().items_center().justify_center().size(if compact { px(32.) } else { px(40.) })
                         .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Subtitles/closed captions unavailable")).build(window, cx))
-                        .child(icon("captions-off").size(if compact { px(20.) } else { px(24.) }).text_color(hsla(0., 0., 1., 0.4))),
+                        .child(icon("cc-outline").size(if compact { px(20.) } else { px(24.) }).text_color(hsla(0., 0., 1., 0.4))),
                 )
             })
             .when(has_captions, |d| {
                 d.child(
-                    ctl_btn("c-cc", if caption_on { "captions" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
-                        let caption = this.player.read(cx).caption;
-                        if caption.is_some() {
-                            this.player.update(cx, |p, cx| p.set_caption(None, cx));
-                        } else {
-                            this.menu = Some(Menu::Captions);
-                            cx.notify();
-                        }
+                    // like youtube.com: the button only turns captions on and off (the
+                    // track and the look are picked in Settings > Subtitles/CC)
+                    ctl_btn("c-cc", if caption_on { "cc-fill" } else { "cc-outline" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
+                        this.player.update(cx, |p, cx| p.toggle_captions(cx));
                     })),
                 )
+            })
+            .when(!narrow && bar_speed_button, |d| {
+                // like TubeHaus: the speed as a button; the wheel changes it by 0.1x, a click resets it
+                let speed = pl_speed;
+                d.child(
+                    div()
+                        .id("c-speed")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h(if compact { px(32.) } else { px(40.) })
+                        .min_w(if compact { px(40.) } else { px(48.) })
+                        .px_2()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                        .text_color(white())
+                        .text_size(if compact { px(13.) } else { px(14.) })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{}x", chip_label(speed).trim_end_matches(".0")))
+                        .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Playback speed: scroll to change, click for normal")).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.player.update(cx, |p, cx| {
+                                p.set_speed(1.0);
+                                p.show_keyboard_feedback(KeyboardFeedback::Speed(p.speed), cx);
+                            });
+                            this.poke(cx);
+                        }))
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            cx.stop_propagation();
+                            let Some(dir) = crate::ui::music::wheel_notch(ev) else { return };
+                            this.player.update(cx, |p, cx| {
+                                let next = ((p.speed + dir * 0.1) * 10.0).round() / 10.0;
+                                p.set_speed(next.clamp(0.1, 4.0));
+                                p.show_keyboard_feedback(KeyboardFeedback::Speed(p.speed), cx);
+                            });
+                            this.poke(cx);
+                        })),
+                )
+            })
+            .when(!narrow && !pl_audio_only && bar_picture_button, |d| {
+                d.child(ctl_btn("c-picture", "contrast").when(self.menu.is_none(), |b| b.tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Picture")).build(window, cx))).on_click(cx.listener(|this, _, _, cx| {
+                    let just_closed = this.menu_closed_at.elapsed() < std::time::Duration::from_millis(400);
+                    let open = matches!(this.menu, Some(Menu::Picture | Menu::PicturePresets));
+                    this.menu = if open || just_closed { None } else { Some(Menu::Picture) };
+                    cx.notify();
+                })))
             })
             .child(ctl_btn("c-settings", "settings").when(self.menu.is_none(), |b| b.tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Settings")).build(window, cx))).on_click(cx.listener(|this, _, _, cx| {
                 // a mouse-down here already closed an open menu (outside click); don't reopen it
@@ -2383,7 +2670,7 @@ impl PlayerView {
             )
     }
 
-    /// Ends a seek-bar or volume drag: seeks to where the bar was let go.
+    /// Ends a seek-bar, volume or speed drag: seeks to where the bar was let go, or saves the value.
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(f) = self.drag_seek.take() {
             self.player.update(cx, |p, _| {
@@ -2393,6 +2680,17 @@ impl PlayerView {
         }
         if std::mem::take(&mut self.drag_vol) {
             self.player.read(cx).save_volume();
+        }
+        if std::mem::take(&mut self.drag_speed) {
+            self.player.read(cx).save_speed();
+        }
+        if let Some(key) = self.drag_align.take() {
+            store::update_settings(|s| s.caption_align = key.to_string());
+            self.player.read(cx).restyle_captions();
+        }
+        if let Some(size) = self.drag_cap.take() {
+            store::update_settings(|s| s.caption_size = size);
+            self.player.read(cx).restyle_captions();
         }
         cx.notify();
     }
@@ -2564,6 +2862,7 @@ impl PlayerView {
                     .when(!audio_only, |d| {
                         let cur = translate(aspect::label(&store::settings_snapshot().aspect_mode)).to_string();
                         d.child(row("m-ar".into(), Some("ratio"), translate("Aspect ratio").into(), Some(cur), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Aspect); cx.notify() })))
+                            .child(row("m-rotation".into(), Some("rotate-cw"), translate("Video rotation").into(), Some(format!("{}°", pl.rotation)), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Rotation); cx.notify() })))
                     })
                     .child({
                         let ambient = store::settings_snapshot().ambient_mode;
@@ -2614,27 +2913,94 @@ impl PlayerView {
             }
             Menu::Speed => {
                 let cur = pl.speed;
-                panel = panel.child(header("Playback speed", Menu::Main, cx));
-                for s in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
-                    panel = panel.child(
-                        row(SharedString::from(format!("s-{s}")), None, speed_label(s), None, (cur - s).abs() < 0.001)
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.menu = None;
-                                t.player.update(cx, |p, cx| { p.set_speed(s); cx.notify() });
-                            })),
-                    );
-                }
-                panel = panel.child(
+                let frac = speed_to_frac(cur);
+                let speed_b = self.speed_bounds.clone();
+                // the sign is drawn, not typeset: font glyphs for "−" and "+" differ in
+                // width and height, so they looked off-centre in the circle
+                let round_btn = |id: &'static str, plus: bool| {
+                    let bar = || div().absolute().rounded_full().bg(white());
                     div()
+                        .id(id)
+                        .relative()
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(hsla(0., 0., 1., 0.15))
+                        .cursor_pointer()
+                        .child(bar().left(px(10.)).top(px(15.)).w(px(12.)).h(px(2.)))
+                        .when(plus, |d| d.child(bar().left(px(15.)).top(px(10.)).w(px(2.)).h(px(12.))))
+                };
+                let slider = div()
+                    .id("speed-slider")
+                    .relative()
+                    .flex_1()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(canvas(move |b, _, _| speed_b.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(hsla(0., 0., 1., 0.2))
+                            .child(div().h_full().rounded_full().w(relative(frac)).bg(white()))
+                            .child(div().absolute().top(px(-8.)).left(relative(frac)).ml(px(-10.)).size(px(20.)).rounded_full().bg(white())),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.drag_speed = true;
+                            let f = Self::frac_in(this.speed_bounds.get(), ev.position.x);
+                            this.player.update(cx, |p, cx| { p.set_speed_live(frac_to_speed(f)); cx.notify() });
+                            cx.notify();
+                        }),
+                    );
+                let chips = div().flex().gap(px(10.)).px_4().pb_4().children(SPEED_CHIPS.iter().map(|&s| {
+                    let on = (cur - s).abs() < 0.001;
+                    div()
+                        .flex_1()
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .py_2()
-                        .child(div().id("s-dec").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("− 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() }))))
-                        .child(div().text_color(white()).text_sm().child(format!("{:.2}x", cur)))
-                        .child(div().id("s-inc").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("+ 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() })))),
-                );
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("s-{s}")))
+                                .w_full()
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(if on { white() } else { hsla(0., 0., 1., 0.15) })
+                                .text_color(if on { black() } else { white() })
+                                .text_size(px(12.5))
+                                .font_weight(if on { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                .cursor_pointer()
+                                .child(chip_label(s))
+                                .on_click(cx.listener(move |t, _, _, cx| t.player.update(cx, |p, cx| { p.set_speed(s); cx.notify() }))),
+                        )
+                        .when(s == 1.0, |d| d.child(div().text_size(px(11.)).text_color(hsla(0., 0., 1., 0.8)).child(translate("Normal"))))
+                }));
+                panel = panel
+                    .child(header("Playback speed", Menu::Main, cx))
+                    .child(div().pt_4().text_center().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(white()).child(format!("{cur:.2}x")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .px_4()
+                            .py_4()
+                            .child(round_btn("s-dec", false).on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed((s - 0.05).max(SLIDER_MIN)); cx.notify() }))))
+                            .child(slider)
+                            .child(round_btn("s-inc", true).on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() })))),
+                    )
+                    .child(chips);
             }
             Menu::Captions => {
                 let cur = pl.caption;
@@ -2646,6 +3012,14 @@ impl PlayerView {
                         t.menu = Some(Menu::CaptionOptions);
                         cx.notify();
                     })))
+                    .when(!tracks.is_empty(), |panel| {
+                        let tl = store::settings_snapshot().caption_translate.clone();
+                        let value = if tl.is_empty() { translate("Off").to_string() } else { crate::player::controller::translate_lang_name(&tl).to_string() };
+                        panel.child(row("cap-tl".into(), Some("languages"), translate("Auto-translate").into(), Some(value), false).on_click(cx.listener(|t, _, _, cx| {
+                            t.menu = Some(Menu::CaptionTranslate);
+                            cx.notify();
+                        })))
+                    })
                     .child(
                     row("cap-off".into(), None, translate("Off").into(), None, cur.is_none()).on_click(cx.listener(|t, _, _, cx| {
                         t.menu = None;
@@ -2654,18 +3028,49 @@ impl PlayerView {
                 );
                 for (i, c) in tracks.iter().enumerate() {
                     panel = panel.child(
-                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && needs_auto_label(&c.name, &c.lang, auto_label) { auto_label } else { "" }), None, cur == Some(i))
+                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && needs_auto_label(&c.name, &c.lang, auto_label) { auto_label } else { "" }), None, cur == Some(i) && store::settings_snapshot().caption_translate.is_empty())
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
+                                // picking a track shows it as it is: auto-translate goes off
+                                store::update_settings(|s| s.caption_translate.clear());
                                 t.player.update(cx, |p, cx| p.set_caption(Some(i), cx));
                             })),
                     );
+                }
+            }
+            Menu::CaptionTranslate => {
+                let cur = store::settings_snapshot().caption_translate.clone();
+                panel = panel.child(header("Auto-translate", Menu::Captions, cx));
+                // the interface language first, right under Off
+                let ui = crate::player::controller::interface_translate_lang();
+                let langs = crate::player::controller::TRANSLATE_LANGS;
+                let choices = std::iter::once(("", translate("Off").to_string()))
+                    .chain(langs.iter().filter(|(c, _)| *c == ui).map(|(c, n)| (*c, n.to_string())))
+                    .chain(langs.iter().filter(|(c, _)| *c != ui).map(|(c, n)| (*c, n.to_string())));
+                for (code, name) in choices {
+                    panel = panel.child(row(SharedString::from(format!("tl-{code}")), None, name, None, cur == code).on_click(cx.listener(move |t, _, _, cx| {
+                        t.menu = None;
+                        store::update_settings(|s| s.caption_translate = code.to_string());
+                        t.player.update(cx, |p, cx| {
+                            // translating needs a track: turn captions on if they're off
+                            let pick = p.caption.or_else(|| {
+                                let lang = store::settings_snapshot().captions_lang.clone();
+                                p.streams.as_ref().filter(|_| !code.is_empty()).and_then(|i| crate::player::controller::pick_caption(i, &lang).or_else(|| (!i.captions.is_empty()).then_some(0)))
+                            });
+                            p.set_caption(pick, cx);
+                        });
+                    })));
                 }
             }
             Menu::Audio => {
                 let cur = pl.audio_track.clone();
                 let tracks = pl.audio_tracks();
                 panel = panel.child(header("Audio track", Menu::Main, cx));
+                panel = panel.child(row("at-default".into(), None, translate("Default").into(), None, cur.is_none()).on_click(cx.listener(|t, _, _, cx| {
+                    t.menu = None;
+                    t.player.update(cx, |p, cx| p.set_audio_track(None, cx));
+                    cx.notify();
+                })));
                 for (i, t) in tracks.into_iter().enumerate() {
                     let active = cur.as_deref() == Some(t.as_str());
                     let t2 = t.clone();
@@ -2689,6 +3094,101 @@ impl PlayerView {
                             cx.notify();
                         });
                     })));
+                }
+            }
+            Menu::PicturePresets => {
+                let s = store::settings_snapshot();
+                panel = panel.child(header("Preset effects", Menu::Picture, cx));
+                for &(value, label, _) in crate::player::controller::PICTURE_PRESETS {
+                    panel = panel.child(row(SharedString::from(format!("pic-{value}")), None, translate(label).into(), None, s.picture_preset == value).on_click(cx.listener(move |t, _, _, cx| {
+                        t.menu = Some(Menu::Picture);
+                        t.player.update(cx, |p, cx| {
+                            p.set_picture_preset(value);
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })));
+                }
+            }
+            Menu::Picture => {
+                let s = store::settings_snapshot();
+                // opened from its own button on the bar, so there is no menu to go back to
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .h_10()
+                        .border_b_1()
+                        .border_color(hsla(0., 0., 1., 0.2))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white())
+                        .child(translate("Picture").to_string()),
+                );
+                let cur = translate(crate::player::controller::picture_label(&s)).to_string();
+                // no icon column: the adjustment rows below line up with the panel's edge
+                panel = panel.child(div()
+                    .id("pic-presets")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .h_10()
+                    .w_full()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(white())
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+                    .child(div().flex_1().child(translate("Preset effects").to_string()))
+                    .child(div().text_color(hsla(0., 0., 1., 0.7)).child(cur))
+                    .child(icon("chevron-right").size_4().text_color(white()))
+                    .on_click(cx.listener(|t, _, _, cx| {
+                    t.menu = Some(Menu::PicturePresets);
+                    cx.notify();
+                })));
+                // fine tuning: each step is 5 on mpv's -100..100 scale
+                let step_btn = |id: SharedString, plus: bool| {
+                    let bar = || div().absolute().rounded_full().bg(white());
+                    div()
+                        .id(id)
+                        .relative()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(hsla(0., 0., 1., 0.15))
+                        .cursor_pointer()
+                        .child(bar().left(px(9.)).top(px(13.)).w(px(10.)).h(px(2.)))
+                        .when(plus, |d| d.child(bar().left(px(13.)).top(px(9.)).w(px(2.)).h(px(10.))))
+                };
+                let values = crate::player::controller::picture_all(&s);
+                for (i, label) in crate::player::controller::PICTURE_ADJUSTMENTS.iter().enumerate() {
+                    let value = values[i];
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_2()
+                            .text_size(px(14.))
+                            .text_color(white())
+                            .child(div().flex_1().child(translate(label)))
+                            .child(step_btn(SharedString::from(format!("pic-dec-{i}")), false).on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| { p.adjust_picture(i, -10); cx.notify() });
+                                cx.notify();
+                            })))
+                            .child(div().w(px(40.)).text_center().child(match i {
+                                1 => format!("{value}°"),
+                                2 => value.to_string(),
+                                _ if value > 0 => format!("+{value}"),
+                                _ => value.to_string(),
+                            }))
+                            .child(step_btn(SharedString::from(format!("pic-inc-{i}")), true).on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| { p.adjust_picture(i, 10); cx.notify() });
+                                cx.notify();
+                            }))),
+                    );
                 }
             }
             Menu::AudioOnly | Menu::Ambient | Menu::Annotations => {
@@ -2723,30 +3223,31 @@ impl PlayerView {
                 }
             }
             Menu::CaptionOptions => {
-                use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
+                use crate::player::controller::{CAPTION_ALIGNS, CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES};
                 let s = store::settings_snapshot();
                 fn name<T: PartialEq>(list: &[(T, &'static str)], v: &T) -> String {
                     translate(list.iter().find(|(k, _)| k == v).map(|(_, l)| *l).unwrap_or("Custom")).to_string()
                 }
                 let font = CAPTION_FONTS.iter().find(|(k, _)| *k == s.caption_font).map(|(_, l)| *l).unwrap_or("Sans-serif");
                 let edge = CAPTION_EDGES.iter().find(|(k, _)| *k == s.caption_edge).map(|(_, l)| *l).unwrap_or("Outline and shadow");
+                let align = CAPTION_ALIGNS.iter().find(|(k, _)| *k == s.caption_align).map(|(_, l)| *l).unwrap_or("Center");
                 let mut rows = vec![
-                    (CapField::Font, "Font family", translate(font).to_string()),
-                    (CapField::Color, "Font color", name(CAPTION_COLORS, &s.caption_color)),
-                    (CapField::Size, "Font size", name(CAPTION_SIZES, &s.caption_size)),
-                    (CapField::Opacity, "Font opacity", name(CAPTION_OPACITIES, &s.caption_opacity)),
-                    (CapField::Background, "Background", translate(if s.caption_background { "On" } else { "Off" }).to_string()),
+                    (Menu::CaptionPick(CapField::Font), "Font family", translate(font).to_string()),
+                    (Menu::CaptionPick(CapField::Color), "Font color", name(CAPTION_COLORS, &s.caption_color)),
+                    (Menu::CaptionSize, "Font size", format!("{}%, {}", caption_size_percent(s.caption_size), translate(align))),
+                    (Menu::CaptionPick(CapField::Opacity), "Font opacity", name(CAPTION_OPACITIES, &s.caption_opacity)),
+                    (Menu::CaptionPick(CapField::Background), "Background", translate(if s.caption_background { "On" } else { "Off" }).to_string()),
                 ];
                 if s.caption_background {
-                    rows.push((CapField::BgColor, "Background color", name(CAPTION_COLORS, &s.caption_bg_color)));
-                    rows.push((CapField::BgOpacity, "Background opacity", name(CAPTION_OPACITIES, &s.caption_bg_opacity)));
+                    rows.push((Menu::CaptionPick(CapField::BgColor), "Background color", name(CAPTION_COLORS, &s.caption_bg_color)));
+                    rows.push((Menu::CaptionPick(CapField::BgOpacity), "Background opacity", name(CAPTION_OPACITIES, &s.caption_bg_opacity)));
                 } else {
-                    rows.push((CapField::Edge, "Character edge style", translate(edge).to_string()));
+                    rows.push((Menu::CaptionPick(CapField::Edge), "Character edge style", translate(edge).to_string()));
                 }
                 panel = panel.child(header("Options", Menu::Captions, cx));
-                for (i, (field, label, value)) in rows.into_iter().enumerate() {
+                for (i, (target, label, value)) in rows.into_iter().enumerate() {
                     panel = panel.child(row(SharedString::from(format!("co-{i}")), None, translate(label).into(), Some(value), false).on_click(cx.listener(move |t, _, _, cx| {
-                        t.menu = Some(Menu::CaptionPick(field));
+                        t.menu = Some(target);
                         cx.notify();
                     })));
                 }
@@ -2761,13 +3262,106 @@ impl PlayerView {
                         s.caption_bg_color = d.caption_bg_color;
                         s.caption_bg_opacity = d.caption_bg_opacity;
                         s.caption_edge = d.caption_edge;
+                        s.caption_align = d.caption_align;
                     });
                     t.player.read(cx).restyle_captions();
                     cx.notify();
                 })));
             }
+            Menu::CaptionSize => {
+                let snap = store::settings_snapshot();
+                let align_key: String = self.drag_align.map(String::from).unwrap_or_else(|| snap.caption_align.clone());
+                let align_frac = caption_align_frac(&align_key);
+                let align_name = crate::player::controller::CAPTION_ALIGNS.iter().find(|(k, _)| *k == align_key).map(|(_, l)| *l).unwrap_or("Center");
+                let align_bounds = self.align_bounds.clone();
+                let tick = |at: f32| div().absolute().top(px(-1.)).left(relative(at)).ml(px(-3.)).size(px(6.)).rounded_full().bg(hsla(0., 0., 1., 0.55));
+                let align_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .h_12()
+                    .child(div().flex_none().w(px(14.)).h(px(10.)).flex().items_center().justify_start().child(div().w(px(10.)).h(px(3.)).rounded_full().bg(white())))
+                    .child(
+                        div()
+                            .id("cap-align-slider")
+                            .relative()
+                            .flex_1()
+                            .py_3()
+                            .cursor_pointer()
+                            .child(canvas(move |b, _, _| align_bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(hsla(0., 0., 1., 0.3))
+                                    .child(tick(0.0))
+                                    .child(tick(0.5))
+                                    .child(tick(1.0))
+                                    .child(div().absolute().top(px(-4.)).left(relative(align_frac)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white())),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let key = caption_align_at(Self::frac_in(this.align_bounds.get(), ev.position.x));
+                                    this.drag_align = Some(key);
+                                    this.player.read(cx).set_caption_align_live(key);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(div().flex_none().w(px(14.)).h(px(10.)).flex().items_center().justify_end().child(div().w(px(10.)).h(px(3.)).rounded_full().bg(white())))
+                    .child(div().flex_none().w_16().text_right().text_sm().text_color(hsla(0., 0., 1., 0.7)).child(translate(align_name).to_string()));
+                let size = self.drag_cap.unwrap_or_else(|| store::settings_snapshot().caption_size);
+                let frac = caption_size_frac(size);
+                let bounds = self.cap_bounds.clone();
+                panel = panel.child(header("Font size", Menu::CaptionOptions, cx)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .h_12()
+                        .child(div().flex_none().w(px(14.)).flex().items_center().justify_center().text_xs().text_color(white()).child("A"))
+                        .child(
+                            div()
+                                .id("cap-size-slider")
+                                .relative()
+                                .flex_1()
+                                .py_3()
+                                .cursor_pointer()
+                                .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .bg(hsla(0., 0., 1., 0.3))
+                                        .child(div().h_full().rounded_full().w(relative(frac)).bg(white()))
+                                        .child(div().absolute().top(px(-4.)).left(relative(frac)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white())),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let size = caption_size_at(Self::frac_in(this.cap_bounds.get(), ev.position.x));
+                                        this.drag_cap = Some(size);
+                                        this.player.read(cx).set_caption_size_live(size);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(div().flex_none().w(px(14.)).flex().items_center().justify_center().text_xl().text_color(white()).child("A"))
+                        .child(div().flex_none().w_16().text_right().text_sm().text_color(hsla(0., 0., 1., 0.7)).child(format!("{}%", caption_size_percent(size)))),
+                )
+                .child(align_row);
+            }
             Menu::CaptionPick(field) => {
-                use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
+                use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES};
                 type Set = Rc<dyn Fn(&mut store::Settings)>;
                 fn num(list: &'static [(u32, &'static str)], cur: u32, set: fn(&mut store::Settings, u32)) -> Vec<(&'static str, bool, Set)> {
                     list.iter().map(|&(v, l)| (l, v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
@@ -2779,7 +3373,6 @@ impl PlayerView {
                 let (title, choices) = match field {
                     CapField::Font => ("Font family", text(CAPTION_FONTS, &s.caption_font, |s, v| s.caption_font = v.into())),
                     CapField::Color => ("Font color", num(CAPTION_COLORS, s.caption_color, |s, v| s.caption_color = v)),
-                    CapField::Size => ("Font size", num(CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v)),
                     CapField::Opacity => ("Font opacity", num(CAPTION_OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v)),
                     CapField::Background => ("Background", num(&[(0, "Off"), (1, "On")], s.caption_background as u32, |s, v| s.caption_background = v == 1)),
                     CapField::BgColor => ("Background color", num(CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v)),
@@ -2794,6 +3387,17 @@ impl PlayerView {
                         t.player.read(cx).restyle_captions();
                         // back to the list, like youtube.com, to change something else
                         t.menu = Some(Menu::CaptionOptions);
+                        cx.notify();
+                    })));
+                }
+            }
+            Menu::Rotation => {
+                let current = self.player.read(cx).rotation;
+                panel = panel.child(header("Video rotation", Menu::Main, cx));
+                for degrees in [0, 90, 180, 270] {
+                    panel = panel.child(row(format!("rotate-{degrees}").into(), None, format!("{degrees}°"), None, current == degrees).on_click(cx.listener(move |t, _, _, cx| {
+                        t.player.update(cx, |p, cx| { p.set_rotation(degrees); cx.notify() });
+                        t.menu = None;
                         cx.notify();
                     })));
                 }

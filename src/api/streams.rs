@@ -525,10 +525,11 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
             .or(media.first())
             .and_then(|l| l.split("URI=\"").nth(1)?.split('"').next());
         if let Some(uri) = probe {
-            if let Err(e) = http::get_text(uri) {
+            let playlist = http::get_text(uri).map_err(|e| {
                 eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
-                return Err(anyhow!("HLS audio playlist unavailable"));
-            }
+                anyhow!("HLS audio playlist unavailable")
+            })?;
+            crate::player::proxy::remember_media_playlist(uri, playlist.into());
         }
     }
     if audio.len() < 2 {
@@ -1071,11 +1072,13 @@ fn parse_player(r: &Value) -> StreamInfo {
         if url.is_empty() {
             continue;
         }
+        let base = url.replace("&fmt=srv3", "");
         info.captions.push(CaptionTrack {
             lang: s(t, "/languageCode").unwrap_or_default(),
             name: t.get("name").map(text).unwrap_or_default(),
-            json3_url: Some(format!("{}&fmt=json3", url.replace("&fmt=srv3", ""))),
-            url: format!("{}&fmt=vtt", url.replace("&fmt=srv3", "")),
+            json3_url: Some(format!("{base}&fmt=json3")),
+            srv3_url: Some(format!("{base}&fmt=srv3")),
+            url: format!("{base}&fmt=vtt"),
             auto: t.get("kind").and_then(Value::as_str) == Some("asr"),
         });
     }
@@ -1151,6 +1154,8 @@ fn sort_formats(info: &mut StreamInfo) {
 }
 
 static YTDLP_CACHED: parking_lot::Mutex<Option<(String, Option<String>)>> = parking_lot::Mutex::new(None);
+/// When yt-dlp was last looked for and not found.
+static YTDLP_MISSED: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
 
 /// Forget where yt-dlp was (or wasn't) found, e.g. after fetching it.
 pub fn reset_ytdlp_cache() {
@@ -1162,10 +1167,22 @@ pub fn ytdlp_path() -> Option<String> {
     let custom = crate::store::settings_snapshot().ytdlp_path.clone();
     if let Some((key, found)) = CACHED.lock().clone() {
         if key == custom {
+            // it may have been installed since, or been locked by a virus scan (#633);
+            // looking again starts programs, so that happens off this thread
+            let mut missed = YTDLP_MISSED.lock();
+            if found.is_none() && missed.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                *missed = Some(std::time::Instant::now());
+                std::thread::spawn(move || {
+                    if let Some(p) = find_ytdlp(&custom) {
+                        *CACHED.lock() = Some((custom, Some(p)));
+                    }
+                });
+            }
             return found;
         }
     }
     let found = find_ytdlp(&custom);
+    *YTDLP_MISSED.lock() = Some(std::time::Instant::now());
     *CACHED.lock() = Some((custom, found.clone()));
     found
 }
@@ -1220,6 +1237,18 @@ pub(crate) fn verification_requested(error: &str) -> bool {
         || e.contains("confirm your age")
         || e.contains("login_required")
         || e.contains("age_check_required")
+}
+
+/// Whether the video itself can't be played (removed, private, blocked), as opposed
+/// to a connection problem or a bot check, which the next video would hit too.
+pub(crate) fn is_unavailable(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    let private = e.contains("private video") || e.contains("video is private");
+    private
+        || !verification_requested(&e)
+            && ["(unplayable)", "(error)", "video unavailable", "video is unavailable", "video is not available", "has been removed", "members-only", "available to this channel's members"]
+                .iter()
+                .any(|m| e.contains(m))
 }
 
 pub(crate) fn needs_sign_in(error: &str) -> bool {
@@ -1355,7 +1384,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
     for (tracks, auto) in [(&v["subtitles"], false), (&v["automatic_captions"], true)] {
         if let Some(m) = tracks.as_object() {
             for (code, list) in m {
-                if let Some(vtt) = list.as_array().and_then(|a| a.iter().find(|x| s(x, "/ext").as_deref() == Some("vtt"))) {
+                let by_ext = |ext: &str| list.as_array()?.iter().find(|item| item["ext"] == ext);
+                if let Some(vtt) = by_ext("vtt") {
                     // Keep actual tracks, including multiple ASR languages. A timedtext
                     // URL with tlang requests an on-demand translation of another track.
                     let url = s(vtt, "/url").unwrap_or_default();
@@ -1369,7 +1399,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
                         lang: code.clone(),
                         name: s(vtt, "/name").unwrap_or(code.clone()),
                         url,
-                        json3_url: list.as_array().and_then(|items| items.iter().find(|item| item["ext"] == "json3")).and_then(|item| s(item, "/url")),
+                        json3_url: by_ext("json3").and_then(|item| s(item, "/url")),
+                        srv3_url: by_ext("srv3").and_then(|item| s(item, "/url")),
                         auto,
                     });
                 }
@@ -1466,12 +1497,13 @@ pub fn pick_formats<'a>(
     let sdr = |f: &StreamFormat| -> u8 { (!is_hdr_codecs(&f.codecs)) as u8 };
     let st = crate::store::settings_snapshot();
     // "Enhanced bitrate": the highest-bitrate stream at the chosen resolution, whatever its codec
+    // (within the preferred codec, when one is chosen)
     let enhanced = st.enhanced_bitrate;
     let video = info
         .video
         .iter()
         .filter(|f| max_height == 0 || fmt_class(f) <= max_height)
-        .max_by_key(|f| if enhanced { (fmt_class(f), sdr(f), f.fps, f.bitrate as u32 / 1000, codec_rank(f)) } else { (fmt_class(f), sdr(f), f.fps, codec_rank(f), f.bitrate as u32 / 1000) })
+        .max_by_key(|f| if enhanced { (fmt_class(f), sdr(f), f.fps, (codec_rank(f) == 3) as u32, f.bitrate as u32 / 1000) } else { (fmt_class(f), sdr(f), f.fps, codec_rank(f), f.bitrate as u32 / 1000) })
         .or_else(|| info.video.iter().min_by_key(|f| fmt_class(f)));
     let audio = {
         let mut cands: Vec<&StreamFormat> = info.audio.iter().collect();

@@ -420,9 +420,6 @@ pub enum MpvEvent {
 pub enum PropValue {
     Double(f64),
     Flag(bool),
-    /// A string property (for example `hwdec-current`). Nothing reads it yet,
-    /// but the event is kept instead of being silently dropped.
-    #[allow(dead_code)]
     Str(String),
     Cache { ranges: Vec<(f64, f64)>, disk_bytes: u64 },
 }
@@ -443,26 +440,20 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("dheight", MPV_FORMAT_DOUBLE),
     ("container-fps", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
+    ("audio-device-list", MPV_FORMAT_STRING),
 ];
 
 #[cfg(windows)]
-fn set_playback_awake(playing: bool, video: bool) {
+fn set_playback_awake(playing: bool) {
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
 
-    let mut flags = ES_CONTINUOUS;
-    if playing {
-        flags |= ES_SYSTEM_REQUIRED;
-        if video {
-            flags |= ES_DISPLAY_REQUIRED;
-        }
-    }
+    let flags = ES_CONTINUOUS | if playing { ES_SYSTEM_REQUIRED } else { 0 };
     unsafe { SetThreadExecutionState(flags) };
 }
 
@@ -496,6 +487,9 @@ pub struct Mpv {
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
+
+/// The shortest time between two rendered pictures (60 a second).
+const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_400);
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
     let shared = unsafe { &*(ctx as *const RenderShared) };
@@ -562,8 +556,6 @@ impl Mpv {
             let ev_cb = events.clone();
             let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
-                #[cfg(windows)]
-                let (mut playing, mut has_video) = (false, false);
                 loop {
                     let e = (f.wait_event)(ev_handle.0, -1.0);
                     if e.is_null() {
@@ -606,16 +598,8 @@ impl Mpv {
                                     }
                                 };
                                 #[cfg(windows)]
-                                match name {
-                                    "core-idle" => {
-                                        playing = matches!(val.as_ref(), Some(PropValue::Flag(false)));
-                                        set_playback_awake(playing, has_video);
-                                    }
-                                    "dwidth" => {
-                                        has_video = matches!(val.as_ref(), Some(PropValue::Double(width)) if *width > 0.0);
-                                        set_playback_awake(playing, has_video);
-                                    }
-                                    _ => {}
+                                if name == "core-idle" {
+                                    set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
                                 }
                                 if let Some(v) = val {
                                     ev_cb(MpvEvent::Prop(name, v));
@@ -626,7 +610,7 @@ impl Mpv {
                     }
                 }
                 #[cfg(windows)]
-                set_playback_awake(false, false);
+                set_playback_awake(false);
             })?;
 
             // render thread
@@ -638,6 +622,7 @@ impl Mpv {
                 let (_, f) = lib().unwrap();
                 let mut buf: Vec<Block> = Vec::new();
                 let mut last_size = (0u32, 0u32);
+                let mut last_render = std::time::Instant::now() - MIN_FRAME_INTERVAL;
                 let fmt = CString::new("bgr0").unwrap();
                 loop {
                     {
@@ -655,6 +640,17 @@ impl Mpv {
                     if flags & RENDER_UPDATE_FRAME == 0 && !forced {
                         continue;
                     }
+                    // At most 60 pictures a second: a 60 fps video at 2x would otherwise
+                    // render, copy and upload 120 full frames a second and fall behind
+                    // (stutter, then freezes). mpv drops the frames that arrive meanwhile
+                    // and the next render shows the newest one.
+                    if !forced {
+                        let since = last_render.elapsed();
+                        if since < MIN_FRAME_INTERVAL {
+                            std::thread::sleep(MIN_FRAME_INTERVAL - since);
+                        }
+                    }
+                    last_render = std::time::Instant::now();
                     let (tw, th) = *r.target.lock();
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
