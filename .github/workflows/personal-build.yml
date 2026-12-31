@@ -69,7 +69,10 @@ jobs:
           # the personal build updates from this fork, not upstream
           sed -i 's|Avaneesh-Inamdar/Stream-Tube-Desktop|sameraskar/Stream-Tube-Desktop|g' src/updater.rs
           grep -q 'const REPO: &str = "sameraskar/Stream-Tube-Desktop";' src/updater.rs
-          git add src/updater.rs
+          # keep this fork's workflow files: the Actions token may not push
+          # workflow changes, and the build only needs windows.yml as it is
+          git checkout origin/main -- .github/workflows
+          git add src/updater.rs .github/workflows
           git commit -m "Point the updater at this fork"
           git push --force origin personal-build
 
