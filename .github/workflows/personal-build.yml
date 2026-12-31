@@ -1,0 +1,99 @@
+name: Personal build
+
+# Keeps a personal Windows build current: when upstream publishes a new
+# desktop release, merge it with the sidebar-folders branch, point the
+# in-app updater at this fork, build the installer, and publish it as a
+# release here so the installed app updates itself from this fork.
+# A merge conflict fails the run and publishes nothing.
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: personal-build
+  cancel-in-progress: false
+
+jobs:
+  personal:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Find the newest upstream desktop release
+        id: up
+        run: |
+          git remote add upstream https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git
+          git fetch --quiet upstream --tags
+          tag=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          if [ -z "$tag" ]; then echo "::error::no upstream release tag found"; exit 1; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Newest upstream desktop release: $tag"
+
+      - name: Skip if this fork already released it
+        id: check
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists on this fork, nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge the release with sidebar folders
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --quiet origin sidebar-folders
+          git checkout -B personal-build origin/sidebar-folders
+          if ! git merge --no-edit "$TAG"; then
+            echo "::error::merge conflict with $TAG, nothing published"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          # the personal build updates from this fork, not upstream
+          sed -i 's|Avaneesh-Inamdar/Stream-Tube-Desktop|sameraskar/Stream-Tube-Desktop|g' src/updater.rs
+          grep -q 'const REPO: &str = "sameraskar/Stream-Tube-Desktop";' src/updater.rs
+          # keep this fork's workflow files: the Actions token may not push
+          # workflow changes, and the build only needs windows.yml as it is
+          git checkout origin/main -- .github/workflows
+          git add src/updater.rs .github/workflows
+          git commit -m "Point the updater at this fork"
+          git push --force origin personal-build
+
+      - name: Build the Windows package
+        if: steps.check.outputs.build == 'true'
+        run: |
+          gh workflow run windows.yml --ref personal-build -f package=true
+          sleep 20
+          run_id=$(gh run list --workflow windows.yml --branch personal-build \
+            --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "Windows build run: $run_id"
+          gh run watch "$run_id" --exit-status
+          gh run download "$run_id" --name windows-x64 --dir dist
+          ls -l dist
+
+      - name: Publish the release on this fork
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --target personal-build \
+            --title "Stream Tube ${TAG#v} (personal build)" \
+            --notes "Upstream $TAG merged with the sidebar Profile folders. The in-app updater in this build checks this fork, so future personal builds install themselves."
