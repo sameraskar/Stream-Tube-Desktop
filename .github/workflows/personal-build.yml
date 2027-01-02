@@ -39,7 +39,7 @@ jobs:
         id: up
         run: |
           git remote add upstream https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git
-          git fetch --quiet upstream --tags
+          git fetch --quiet --force upstream --tags
           tag=$(git tag -l 'v*' --sort=-v:refname | head -n1)
           if [ -z "$tag" ]; then echo "::error::no upstream release tag found"; exit 1; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
