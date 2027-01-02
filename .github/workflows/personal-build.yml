@@ -10,6 +10,11 @@ on:
   schedule:
     - cron: "23 6 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if the release already exists"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -44,8 +49,9 @@ jobs:
         id: check
         env:
           TAG: ${{ steps.up.outputs.tag }}
+          FORCE: ${{ inputs.force }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
             echo "Release $TAG already exists on this fork, nothing to do."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
@@ -93,6 +99,7 @@ jobs:
         env:
           TAG: ${{ steps.up.outputs.tag }}
         run: |
+          gh release delete "$TAG" --yes || true
           gh release create "$TAG" dist/* \
             --target personal-build \
             --title "Stream Tube ${TAG#v} (personal build)" \
