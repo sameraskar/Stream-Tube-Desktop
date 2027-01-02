@@ -1322,11 +1322,12 @@ mod watch_page_live {
 
 #[derive(Clone)]
 struct SidebarData {
-    key: u64,
+    key: (u64, u64, u64),
     /// the protected lists only (Watch later, Favorites)
     playlists: Vec<store::LocalPlaylist>,
     subs: Vec<store::Subscription>,
     profiles: Vec<store::Profile>,
+    new_video_channels: std::collections::HashSet<String>,
 }
 
 // GPUI copies a cached view's hitboxes into frames that reuse it, but not its
@@ -4003,15 +4004,45 @@ impl AppView {
     /// The sidebar's lists, read from the database only after something was written
     /// (the sidebar is drawn on every shell render).
     fn sidebar_data(&mut self) -> SidebarData {
-        let key = store::generation();
+        let generation = store::generation();
+        let history_revision = store::history_revision();
+        let subs = store::subscriptions();
+        let mut feed_hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut feeds = Vec::new();
+        for sub in &subs {
+            let feed = store::feed_cache_get(&sub.channel_id);
+            use std::hash::{Hash, Hasher};
+            sub.channel_id.hash(&mut feed_hasher);
+            if let Some((videos, fetched_at)) = &feed {
+                fetched_at.hash(&mut feed_hasher);
+                for video in videos {
+                    video.id.hash(&mut feed_hasher);
+                }
+            } else {
+                false.hash(&mut feed_hasher);
+            }
+            feeds.push((sub.channel_id.clone(), feed));
+        }
+        use std::hash::Hasher;
+        let key = (generation, history_revision, feed_hasher.finish());
         match &self.sidebar_cache {
             Some(c) if c.key == key => c.clone(),
             _ => {
+                let watched_ids: std::collections::HashSet<String> = store::progress_map().into_iter().map(|(id, _)| id).collect();
+                let new_video_channels = feeds
+                    .into_iter()
+                    .filter_map(|(channel_id, feed)| {
+                        let (videos, _) = feed?;
+                        let ids: Vec<String> = videos.into_iter().map(|video| video.id).collect();
+                        (!store::channel_new_videos(&channel_id, &ids, &watched_ids).new_ids.is_empty()).then_some(channel_id)
+                    })
+                    .collect();
                 let d = SidebarData {
                     key,
                     playlists: store::playlists().into_iter().filter(|p| p.protected).collect(),
-                    subs: store::subscriptions(),
+                    subs,
                     profiles: store::profiles(),
+                    new_video_channels,
                 };
                 self.sidebar_cache = Some(d.clone());
                 d
@@ -4113,7 +4144,7 @@ impl AppView {
                 .into_any_element();
         }
         // one row: icon (or avatar) + label, YouTube-like density
-        let row = |id: SharedString, lead: AnyElement, label: String, active: bool| {
+        let row = |id: SharedString, lead: AnyElement, label: String, active: bool, has_new: bool| {
             div()
                 .id(id)
                 .flex()
@@ -4130,12 +4161,13 @@ impl AppView {
                 .hover(move |s| s.bg(p.hover))
                 .child(div().flex().flex_none().items_center().justify_center().size(rems(1.5)).child(lead))
                 .child(div().flex_1().min_w_0().truncate().child(label))
+                .when(has_new, |d| d.child(div().size(px(6.)).flex_none().rounded_full().bg(p.accent)))
         };
         let ic = |name: &str, active: bool| -> AnyElement {
             icon(name).size_5().text_color(if active { p.accent } else { p.text }).into_any_element()
         };
         let entry = |id: &'static str, name: &'static str, label: &str, r: Route, active: bool, cx: &mut Context<Self>| {
-            Self::bind_sidebar_nav(row(id.into(), ic(name, active), t(label).to_string(), active), r, None, cx)
+            Self::bind_sidebar_nav(row(id.into(), ic(name, active), t(label).to_string(), active, false), r, None, cx)
         };
         let heading = |title: &str| {
             div()
@@ -4176,8 +4208,8 @@ impl AppView {
             .child(entry("s-hist", "history", "History", Route::History, route == Route::History, cx))
             .child(entry("s-pl", "list-video", "Playlists", Route::Library, route == Route::Library, cx));
         let incognito = crate::incognito::active();
-        let SidebarData { playlists, subs, profiles, .. } = if incognito {
-            SidebarData { key: 0, playlists: Vec::new(), subs: Vec::new(), profiles: Vec::new() }
+        let SidebarData { playlists, subs, profiles, new_video_channels, .. } = if incognito {
+            SidebarData { key: (0, 0, 0), playlists: Vec::new(), subs: Vec::new(), profiles: Vec::new(), new_video_channels: Default::default() }
         } else {
             self.sidebar_data()
         };
@@ -4193,7 +4225,7 @@ impl AppView {
             };
             let active = route == target;
             col = col.child(Self::bind_sidebar_nav(
-                row(SharedString::from(format!("s-lp-{}", pl.id)), ic(name, active), t(&pl.name).to_string(), active),
+                row(SharedString::from(format!("s-lp-{}", pl.id)), ic(name, active), t(&pl.name).to_string(), active, false),
                 target,
                 None,
                 cx,
@@ -4236,6 +4268,7 @@ impl AppView {
                 for pr in &profiles {
                     let pid = pr.id;
                     let open = self.profile_folders_open.contains(&pid);
+                    let new_count = pr.channels.iter().filter(|channel_id| new_video_channels.contains(*channel_id)).count();
                     let header = div()
                         .id(SharedString::from(format!("s-pf-{pid}")))
                         .flex()
@@ -4271,14 +4304,29 @@ impl AppView {
                         )
                         .child(div().flex_none().size(px(10.)).rounded_full().bg(rgb(pr.color)))
                         .child(div().flex_1().min_w_0().truncate().child(pr.name.clone()))
-                        .child(div().flex_none().text_xs().text_color(p.text2).child(pr.channels.len().to_string()));
-                    col = col.child(Self::bind_sidebar_nav(header, Route::Subscriptions(Some(pid)), None, cx));
+                        .when(new_count > 0, |d| d.child(
+                            div().flex_none().px_2().py_1().rounded_full().bg(p.chip).text_xs().text_color(p.accent).child(new_count.to_string()),
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.profile_folders_open.remove(&pid) {
+                                this.profile_folders_open.insert(pid);
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let target = Route::Subscriptions(Some(pid));
+                            open_menu(ev.position, vec![MenuItem::new("app-window", t("Open in new tab"), move |window, cx| {
+                                open_in_new_tab(target.clone(), false, window, cx);
+                            })], window, cx);
+                        });
+                    col = col.child(header);
                     if open {
                         for sub in subs.iter().filter(|s| pr.channels.contains(&s.channel_id)) {
                             let cid = sub.channel_id.clone();
                             let active = route == Route::Channel(cid.clone());
                             col = col.child(div().pl_3().child(Self::bind_sidebar_nav(
-                                row(SharedString::from(format!("s-pf-{pid}-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active),
+                                row(SharedString::from(format!("s-pf-{pid}-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active, new_video_channels.contains(&sub.channel_id)),
                                 Route::Channel(cid.clone()),
                                 Some((cid, sub.name.clone())),
                                 cx,
@@ -4287,7 +4335,7 @@ impl AppView {
                         for cid in pr.channels.iter().filter(|c| !subs.iter().any(|s| &s.channel_id == *c)) {
                             let active = route == Route::Channel(cid.clone());
                             col = col.child(div().pl_3().child(Self::bind_sidebar_nav(
-                                row(SharedString::from(format!("s-pf-{pid}-{cid}")), avatar(None, px(24.), cid, cx), cid.clone(), active),
+                                row(SharedString::from(format!("s-pf-{pid}-{cid}")), avatar(None, px(24.), cid, cx), cid.clone(), active, new_video_channels.contains(cid)),
                                 Route::Channel(cid.clone()),
                                 None,
                                 cx,
@@ -4301,7 +4349,7 @@ impl AppView {
                     let cid = sub.channel_id.clone();
                     let active = route == Route::Channel(cid.clone());
                     col = col.child(Self::bind_sidebar_nav(
-                        row(SharedString::from(format!("s-sub-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active),
+                        row(SharedString::from(format!("s-sub-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active, new_video_channels.contains(&sub.channel_id)),
                         Route::Channel(cid.clone()),
                         Some((cid, sub.name.clone())),
                         cx,
@@ -4314,6 +4362,7 @@ impl AppView {
                             "s-subs-more".into(),
                             icon(if expanded { "chevron-up" } else { "chevron-down" }).size_5().text_color(p.text).into_any_element(),
                             if expanded { t("Show fewer").into() } else { tf!("Show {0} more", flat.len() - SHOWN) },
+                            false,
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -4329,7 +4378,7 @@ impl AppView {
                     let cid = sub.channel_id.clone();
                     let active = route == Route::Channel(cid.clone());
                     col = col.child(Self::bind_sidebar_nav(
-                        row(SharedString::from(format!("s-sub-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active),
+                        row(SharedString::from(format!("s-sub-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active, new_video_channels.contains(&sub.channel_id)),
                         Route::Channel(cid.clone()),
                         Some((cid, sub.name.clone())),
                         cx,
@@ -4342,6 +4391,7 @@ impl AppView {
                             "s-subs-more".into(),
                             icon(if expanded { "chevron-up" } else { "chevron-down" }).size_5().text_color(p.text).into_any_element(),
                             if expanded { t("Show fewer").into() } else { tf!("Show {0} more", subs.len() - SHOWN) },
+                            false,
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -4358,7 +4408,7 @@ impl AppView {
             for (i, (name, _)) in innertube::EXPLORE.iter().enumerate() {
                 let active = route == Route::Explore(i);
                 col = col.child(Self::bind_sidebar_nav(
-                    row(SharedString::from(format!("s-ex-{i}")), ic(icons.get(i).copied().unwrap_or("compass"), active), t(name).to_string(), active),
+                    row(SharedString::from(format!("s-ex-{i}")), ic(icons.get(i).copied().unwrap_or("compass"), active), t(name).to_string(), active, false),
                     Route::Explore(i),
                     None,
                     cx,
