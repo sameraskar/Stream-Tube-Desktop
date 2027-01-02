@@ -647,7 +647,7 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
      CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
-     CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);\r\n     CREATE TABLE IF NOT EXISTS feed_seen_ids (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);\r\n     CREATE TABLE IF NOT EXISTS feed_seen_ids (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, seeded INTEGER NOT NULL DEFAULT 0);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
      CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
 
@@ -782,6 +782,7 @@ pub(crate) fn db() -> &'static Mutex<Connection> {
         conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
         migrate_history_sync(&conn);
+        migrate_feed_seen_ids(&conn);
         // built-in playlists
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM playlists WHERE protected=1", [], |r| r.get(0))
@@ -970,10 +971,25 @@ pub struct ChannelNewVideos {
     pub new_ids: HashSet<String>,
 }
 
+fn migrate_feed_seen_ids(conn: &Connection) {
+    let _ = conn.execute("ALTER TABLE feed_seen_ids ADD COLUMN seeded INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("DELETE FROM feed_seen_ids WHERE channel_id = ''", []);
+}
+
 pub fn channel_new_videos(channel_id: &str, current_ids: &[String], watched_ids: &HashSet<String>) -> ChannelNewVideos {
+    if channel_id.is_empty() {
+        return ChannelNewVideos::default();
+    }
     let conn = db().lock();
-    let saved: Option<String> = conn.query_row("SELECT json FROM feed_seen_ids WHERE channel_id=?1", [channel_id], |r| r.get(0)).optional().ok().flatten();
-    let Some(saved) = saved else { return ChannelNewVideos::default() };
+    let saved: Option<(String, i64)> = conn
+        .query_row("SELECT json, seeded FROM feed_seen_ids WHERE channel_id=?1", [channel_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .ok()
+        .flatten();
+    let Some((saved, seeded)) = saved else { return ChannelNewVideos::default() };
+    if seeded == 0 {
+        return ChannelNewVideos::default();
+    }
     let seen: HashSet<String> = serde_json::from_str(&saved).unwrap_or_default();
     ChannelNewVideos {
         has_baseline: true,
@@ -982,9 +998,30 @@ pub fn channel_new_videos(channel_id: &str, current_ids: &[String], watched_ids:
 }
 
 pub fn baseline_feed_ids(channel_id: &str, ids: &[String]) -> bool {
-    let ids = bounded_feed_ids(ids);
-    let Ok(json) = serde_json::to_string(&ids) else { return false };
-    db().lock().execute("INSERT OR IGNORE INTO feed_seen_ids(channel_id, json) VALUES (?1, ?2)", params![channel_id, json]).unwrap_or(0) > 0
+    if channel_id.is_empty() {
+        return false;
+    }
+    let conn = db().lock();
+    let existing: Option<(String, i64)> = match conn
+        .query_row("SELECT json, seeded FROM feed_seen_ids WHERE channel_id=?1", [channel_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+    {
+        Ok(row) => row,
+        Err(_) => return false,
+    };
+    if existing.as_ref().is_some_and(|(_, seeded)| *seeded != 0) {
+        return false;
+    }
+    let prior: Vec<String> = existing.and_then(|(s, _)| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let merged = merge_feed_ids(ids, &prior);
+    let Ok(json) = serde_json::to_string(&merged) else { return false };
+    conn.execute(
+        "INSERT INTO feed_seen_ids(channel_id, json, seeded) VALUES (?1, ?2, 1)
+         ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json, seeded=1 WHERE feed_seen_ids.seeded = 0",
+        params![channel_id, json],
+    )
+    .unwrap_or(0)
+        > 0
 }
 
 fn bounded_feed_ids(ids: &[String]) -> Vec<String> {
@@ -992,8 +1029,15 @@ fn bounded_feed_ids(ids: &[String]) -> Vec<String> {
     ids.iter().filter(|id| !id.is_empty() && unique.insert((*id).clone())).take(FEED_SEEN_ID_CAP).cloned().collect()
 }
 
+fn merge_feed_ids(primary: &[String], existing: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(primary.len() + existing.len());
+    merged.extend(primary.iter().cloned());
+    merged.extend(existing.iter().cloned());
+    bounded_feed_ids(&merged)
+}
+
 pub fn mark_feed_ids_seen(channel_id: &str, ids: &[String]) {
-    if !ids.iter().any(|id| !id.is_empty()) {
+    if channel_id.is_empty() || !ids.iter().any(|id| !id.is_empty()) {
         return;
     }
     let conn = db().lock();
@@ -1005,13 +1049,10 @@ pub fn mark_feed_ids_seen(channel_id: &str, ids: &[String]) {
         Err(_) => return,
     };
     let existing: Vec<String> = saved.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let mut merged = Vec::with_capacity(ids.len() + existing.len());
-    merged.extend(ids.iter().cloned());
-    merged.extend(existing);
-    let merged = bounded_feed_ids(&merged);
+    let merged = merge_feed_ids(ids, &existing);
     let Ok(json) = serde_json::to_string(&merged) else { return };
     let _ = conn.execute(
-        "INSERT INTO feed_seen_ids(channel_id, json) VALUES (?1, ?2)
+        "INSERT INTO feed_seen_ids(channel_id, json, seeded) VALUES (?1, ?2, 0)
          ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json",
         params![channel_id, json],
     );
@@ -1059,8 +1100,10 @@ pub fn history_add(v: &VideoItem) {
             tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
             tx.commit()?;
         }
+        if let Some(channel_id) = v.channel_id.as_deref().filter(|id| !id.is_empty()) {
+            mark_feed_ids_seen(channel_id, &[v.id.clone()]);
+        }
         history_changed();
-        mark_feed_ids_seen(v.channel_id.as_deref().unwrap_or(""), &[v.id.clone()]);
         Ok(())
     })();
     if let Err(error) = result {
@@ -2150,6 +2193,145 @@ mod progress_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(read(), Some(77.0));
+    }
+}
+
+#[cfg(test)]
+mod feed_seen_tests {
+    use super::*;
+
+    fn clear_channel(channel_id: &str) {
+        let _ = db().lock().execute("DELETE FROM feed_seen_ids WHERE channel_id=?1", [channel_id]);
+    }
+
+    fn clear_history_ids(ids: &[&str]) {
+        let conn = db().lock();
+        for id in ids {
+            let _ = conn.execute("DELETE FROM history WHERE video_id=?1", [id]);
+            let _ = conn.execute("DELETE FROM history_sync WHERE video_id=?1", [id]);
+        }
+    }
+
+    #[test]
+    fn baseline_then_new_id_then_watch_clears() {
+        let ch = "UC-feed-seen-watch-clears";
+        let old1 = "fs-wc-old-1".to_string();
+        let old2 = "fs-wc-old-2".to_string();
+        let new1 = "fs-wc-new-1".to_string();
+        clear_channel(ch);
+        clear_history_ids(&[&new1]);
+
+        assert!(baseline_feed_ids(ch, &[old1.clone(), old2.clone()]));
+        assert!(!baseline_feed_ids(ch, &[old1.clone(), old2.clone(), new1.clone()]));
+
+        let before = channel_new_videos(ch, &[new1.clone(), old1.clone(), old2.clone()], &HashSet::new());
+        assert!(before.has_baseline);
+        assert_eq!(before.new_ids, HashSet::from([new1.clone()]));
+
+        history_add(&VideoItem {
+            id: new1.clone(),
+            channel_id: Some(ch.into()),
+            ..Default::default()
+        });
+
+        // Must clear both via feed_seen_ids (even with empty watched_ids) and via progress_map().
+        let after_seen = channel_new_videos(ch, &[new1.clone(), old1.clone(), old2.clone()], &HashSet::new());
+        assert!(after_seen.has_baseline);
+        assert!(after_seen.new_ids.is_empty());
+
+        let watched_ids: HashSet<String> = progress_map().into_keys().collect();
+        assert!(watched_ids.contains(&new1));
+        assert!(channel_new_videos(ch, &[new1.clone(), old1, old2], &watched_ids).new_ids.is_empty());
+
+        clear_channel(ch);
+        clear_history_ids(&[&new1]);
+    }
+
+    #[test]
+    fn empty_channel_id_writes_nothing() {
+        clear_history_ids(&["fs-empty-3", "fs-empty-4"]);
+        mark_feed_ids_seen("", &["fs-empty-1".into()]);
+        assert!(!baseline_feed_ids("", &["fs-empty-2".into()]));
+        assert_eq!(channel_new_videos("", &["fs-empty-1".into()], &HashSet::new()), ChannelNewVideos::default());
+        history_add(&VideoItem {
+            id: "fs-empty-3".into(),
+            channel_id: None,
+            ..Default::default()
+        });
+        history_add(&VideoItem {
+            id: "fs-empty-4".into(),
+            channel_id: Some("".into()),
+            ..Default::default()
+        });
+        let watched_ids: HashSet<String> = progress_map().into_keys().collect();
+        assert!(watched_ids.contains("fs-empty-3"));
+        assert!(watched_ids.contains("fs-empty-4"));
+        let count: i64 = db()
+            .lock()
+            .query_row("SELECT COUNT(*) FROM feed_seen_ids WHERE channel_id=''", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        clear_history_ids(&["fs-empty-3", "fs-empty-4"]);
+    }
+
+    #[test]
+    fn mark_before_baseline_does_not_block_seeding() {
+        let ch = "UC-feed-seen-mark-first";
+        let pre = "fs-mf-pre".to_string();
+        let b1 = "fs-mf-b1".to_string();
+        let b2 = "fs-mf-b2".to_string();
+        let b3 = "fs-mf-b3".to_string();
+        clear_channel(ch);
+
+        mark_feed_ids_seen(ch, &[pre.clone()]);
+        let before_seed = channel_new_videos(ch, &[b1.clone(), b2.clone()], &HashSet::new());
+        assert!(!before_seed.has_baseline);
+        assert!(before_seed.new_ids.is_empty());
+
+        assert!(baseline_feed_ids(ch, &[b1.clone(), b2.clone()]));
+        assert!(!baseline_feed_ids(ch, &[b3.clone()]));
+
+        let after_seed = channel_new_videos(ch, &[b1.clone(), b2.clone(), pre], &HashSet::new());
+        assert!(after_seed.has_baseline);
+        assert!(after_seed.new_ids.is_empty());
+
+        let with_new = channel_new_videos(ch, &[b3.clone(), b1, b2], &HashSet::new());
+        assert!(with_new.has_baseline);
+        assert_eq!(with_new.new_ids, HashSet::from([b3]));
+
+        clear_channel(ch);
+    }
+
+    #[test]
+    fn merge_feed_ids_dedupes_filters_and_caps_newest_first() {
+        let existing: Vec<String> = (0..FEED_SEEN_ID_CAP).map(|i| format!("old-{i}")).collect();
+        let incoming = vec!["".to_string(), "new-1".to_string(), "old-2".to_string(), "new-1".to_string()];
+        let merged = merge_feed_ids(&incoming, &existing);
+        assert_eq!(merged.len(), FEED_SEEN_ID_CAP);
+        assert_eq!(merged[0], "new-1");
+        assert_eq!(merged[1], "old-2");
+        assert_eq!(merged[2], "old-0");
+        assert!(!merged.contains(&"".to_string()));
+        assert!(!merged.contains(&format!("old-{}", FEED_SEEN_ID_CAP - 1)));
+    }
+
+    #[test]
+    fn migrates_existing_feed_seen_ids_as_unseeded_and_drops_empty_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE feed_seen_ids (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL);").unwrap();
+        conn.execute("INSERT INTO feed_seen_ids(channel_id, json) VALUES ('UC-legacy', '[\"v1\"]')", []).unwrap();
+        conn.execute("INSERT INTO feed_seen_ids(channel_id, json) VALUES ('', '[\"junk\"]')", []).unwrap();
+        migrate_feed_seen_ids(&conn);
+        migrate_feed_seen_ids(&conn);
+        let (json, seeded): (String, i64) = conn
+            .query_row("SELECT json, seeded FROM feed_seen_ids WHERE channel_id='UC-legacy'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(json, "[\"v1\"]");
+        assert_eq!(seeded, 0);
+        let empty_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM feed_seen_ids WHERE channel_id=''", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(empty_count, 0);
     }
 }
 
