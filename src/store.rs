@@ -993,9 +993,24 @@ fn bounded_feed_ids(ids: &[String]) -> Vec<String> {
 }
 
 pub fn mark_feed_ids_seen(channel_id: &str, ids: &[String]) {
-    let ids = bounded_feed_ids(ids);
-    let Ok(json) = serde_json::to_string(&ids) else { return };
-    let _ = db().lock().execute(
+    if !ids.iter().any(|id| !id.is_empty()) {
+        return;
+    }
+    let conn = db().lock();
+    let saved: Option<String> = match conn
+        .query_row("SELECT json FROM feed_seen_ids WHERE channel_id=?1", [channel_id], |r| r.get(0))
+        .optional()
+    {
+        Ok(saved) => saved,
+        Err(_) => return,
+    };
+    let existing: Vec<String> = saved.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut merged = Vec::with_capacity(ids.len() + existing.len());
+    merged.extend(ids.iter().cloned());
+    merged.extend(existing);
+    let merged = bounded_feed_ids(&merged);
+    let Ok(json) = serde_json::to_string(&merged) else { return };
+    let _ = conn.execute(
         "INSERT INTO feed_seen_ids(channel_id, json) VALUES (?1, ?2)
          ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json",
         params![channel_id, json],
@@ -1034,16 +1049,18 @@ pub fn history_add(v: &VideoItem) {
     }
     let result = (|| -> Result<()> {
         let j = serde_json::to_string(v)?;
-        let mut conn = db().lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            HISTORY_ADD,
-            params![v.id, j, crate::api::json::now()],
-        )?;
-        tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
-        tx.commit()?;
+        {
+            let mut conn = db().lock();
+            let tx = conn.transaction()?;
+            tx.execute(
+                HISTORY_ADD,
+                params![v.id, j, crate::api::json::now()],
+            )?;
+            tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
+            tx.commit()?;
+        }
         history_changed();
-        mark_feed_ids_seen(&v.channel_id.as_deref().unwrap_or(""), &[v.id.clone()]);
+        mark_feed_ids_seen(v.channel_id.as_deref().unwrap_or(""), &[v.id.clone()]);
         Ok(())
     })();
     if let Err(error) = result {

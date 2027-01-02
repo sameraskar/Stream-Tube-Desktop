@@ -1296,7 +1296,7 @@ mod watch_page_live {
                     let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?;
                     page.read(cx).chat_layout()
                 });
-                let Some((bounds, max, n, offset)) = layout else { continue };
+                let Some((bounds, max, n, _offset)) = layout else { continue };
                 // wait for a scrollable amount of messages and a laid-out frame
                 if n < 25 || bounds.size.height <= px(0.) {
                     eprintln!("waiting: {n} messages, list {:?}, can scroll {:?}", bounds.size, max);
@@ -4011,7 +4011,7 @@ impl AppView {
         let mut feeds = Vec::new();
         for sub in &subs {
             let feed = store::feed_cache_get(&sub.channel_id);
-            use std::hash::{Hash, Hasher};
+            use std::hash::Hash;
             sub.channel_id.hash(&mut feed_hasher);
             if let Some((videos, fetched_at)) = &feed {
                 fetched_at.hash(&mut feed_hasher);
