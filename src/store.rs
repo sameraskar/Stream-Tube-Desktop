@@ -1,4 +1,4 @@
-//! Persistent storage: settings (JSON) + SQLite for subscriptions, history, playlists, caches.
+﻿//! Persistent storage: settings (JSON) + SQLite for subscriptions, history, playlists, caches.
 use crate::api::types::VideoItem;
 use crate::i18n::AppLanguage;
 use anyhow::Result;
@@ -647,7 +647,7 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
      CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
-     CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);\r\n     CREATE TABLE IF NOT EXISTS feed_seen_ids (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
      CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
 
@@ -961,6 +961,46 @@ pub fn feed_cache_put(channel_id: &str, videos: &[VideoItem]) {
     }
 }
 
+
+pub const FEED_SEEN_ID_CAP: usize = 200;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelNewVideos {
+    pub has_baseline: bool,
+    pub new_ids: HashSet<String>,
+}
+
+pub fn channel_new_videos(channel_id: &str, current_ids: &[String], watched_ids: &HashSet<String>) -> ChannelNewVideos {
+    let conn = db().lock();
+    let saved: Option<String> = conn.query_row("SELECT json FROM feed_seen_ids WHERE channel_id=?1", [channel_id], |r| r.get(0)).optional().ok().flatten();
+    let Some(saved) = saved else { return ChannelNewVideos::default() };
+    let seen: HashSet<String> = serde_json::from_str(&saved).unwrap_or_default();
+    ChannelNewVideos {
+        has_baseline: true,
+        new_ids: current_ids.iter().filter(|id| !seen.contains(*id) && !watched_ids.contains(*id)).cloned().collect(),
+    }
+}
+
+pub fn baseline_feed_ids(channel_id: &str, ids: &[String]) -> bool {
+    let ids = bounded_feed_ids(ids);
+    let Ok(json) = serde_json::to_string(&ids) else { return false };
+    db().lock().execute("INSERT OR IGNORE INTO feed_seen_ids(channel_id, json) VALUES (?1, ?2)", params![channel_id, json]).unwrap_or(0) > 0
+}
+
+fn bounded_feed_ids(ids: &[String]) -> Vec<String> {
+    let mut unique = HashSet::new();
+    ids.iter().filter(|id| !id.is_empty() && unique.insert((*id).clone())).take(FEED_SEEN_ID_CAP).cloned().collect()
+}
+
+pub fn mark_feed_ids_seen(channel_id: &str, ids: &[String]) {
+    let ids = bounded_feed_ids(ids);
+    let Ok(json) = serde_json::to_string(&ids) else { return };
+    let _ = db().lock().execute(
+        "INSERT INTO feed_seen_ids(channel_id, json) VALUES (?1, ?2)
+         ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json",
+        params![channel_id, json],
+    );
+}
 // ───────────────────────── history ─────────────────────────
 
 #[derive(Clone, Debug)]
@@ -1003,6 +1043,7 @@ pub fn history_add(v: &VideoItem) {
         tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
         tx.commit()?;
         history_changed();
+        mark_feed_ids_seen(&v.channel_id.as_deref().unwrap_or(""), &[v.id.clone()]);
         Ok(())
     })();
     if let Err(error) = result {
@@ -2122,3 +2163,6 @@ pub fn sync_autostart() {
         });
     }
 }
+
+
+

@@ -1,4 +1,4 @@
-//! Subscription feed: parallel per-channel fetching with caching (like FreeTube's local feed).
+﻿//! Subscription feed: parallel per-channel fetching with caching (like FreeTube's local feed).
 use crate::api::types::*;
 use crate::api::{innertube, services};
 use crate::store::{self, Subscription};
@@ -120,7 +120,7 @@ pub fn refresh(channel_filter: Option<Vec<String>>, progress: impl Fn(usize, usi
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(sub) = subs.get(i) else { break };
                 match fetch_channel(sub, full, shorts, live) {
-                    Some(v) => store::feed_cache_put(&sub.channel_id, &v),
+                    Some(v) => { store::feed_cache_put(&sub.channel_id, &v); let ids: Vec<String> = v.iter().map(|vi| vi.id.clone()).collect(); let _ = store::baseline_feed_ids(&sub.channel_id, &ids); }
                     None => {
                         failed.fetch_add(1, Ordering::SeqCst);
                     }
@@ -137,3 +137,4 @@ pub fn refresh(channel_filter: Option<Vec<String>>, progress: impl Fn(usize, usi
     let (feed, _) = cached_feed(filter);
     (feed, failed.load(Ordering::SeqCst))
 }
+
