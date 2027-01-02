@@ -54,17 +54,30 @@ impl Global for Updates {}
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+fn version_or_default(override_v: Option<&'static str>) -> &'static str {
+    match override_v.map(|v| v.trim().trim_start_matches(['v', 'V'])) {
+        Some(v) if v.bytes().next().is_some_and(|b| b.is_ascii_digit()) => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
 }
 
-/// (major, minor, patch, stage, stage number). A plain release ranks above any
-/// alpha / beta / rc of the same number.
-fn parse_version(v: &str) -> (u64, u64, u64, u32, u64) {
+pub fn current_version() -> &'static str {
+    version_or_default(option_env!("STREAMTUBE_VERSION"))
+}
+
+/// (major, minor, patch, build, stage, stage number). A plain release ranks above
+/// any alpha / beta / rc of the same number.
+fn parse_version(v: &str) -> (u64, u64, u64, u64, u32, u64) {
     let v = v.trim().trim_start_matches(['v', 'V']);
+    let v = v.split_once('+').map_or(v, |(base, _)| base);
     let (core, pre) = v.split_once('-').unwrap_or((v, ""));
     let mut n = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-    let (a, b, c) = (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
+    let (a, b, c, d) = (
+        n.next().unwrap_or(0),
+        n.next().unwrap_or(0),
+        n.next().unwrap_or(0),
+        n.next().unwrap_or(0),
+    );
     let pre = pre.to_ascii_lowercase();
     let stage = if pre.is_empty() {
         9
@@ -78,7 +91,7 @@ fn parse_version(v: &str) -> (u64, u64, u64, u32, u64) {
         0
     };
     let num = pre.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
-    (a, b, c, stage, num)
+    (a, b, c, d, stage, num)
 }
 
 pub fn is_newer(tag: &str, current: &str) -> bool {
@@ -362,6 +375,40 @@ mod tests {
         assert!(is_newer("v0.2.0-alpha", "0.1.0"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0-alpha"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0"));
+
+        // Four-part personal build ordering: 1.2.5 < 1.2.5.1 < 1.2.5.2 < 1.2.6.
+        assert!(is_newer("1.2.5.1", "1.2.5"));
+        assert!(is_newer("1.2.5.2", "1.2.5.1"));
+        assert!(is_newer("1.2.6", "1.2.5.2"));
+        assert!(is_newer("v1.2.6", "v1.2.5.2"));
+        assert!(!is_newer("1.2.5", "1.2.5.1"));
+        assert!(!is_newer("1.2.5.1", "1.2.5.2"));
+        assert!(!is_newer("1.2.5.0", "1.2.5"));
+        assert!(!is_newer("1.2.5", "1.2.5.0"));
+        assert!(is_newer("1.2.5.1", "1.2.5.1-rc.1"));
+        assert!(is_newer("v1.2.5.1-rc.1", "1.2.5.1-beta.2"));
+        assert!(is_newer("v1.2.5.1-beta", "1.2.5.1-alpha.3"));
+        assert!(is_newer("1.2.5.1-alpha.1", "1.2.5"));
+        assert!(is_newer("1.2.5.1+build.42", "1.2.5"));
+        assert!(!is_newer("1.2.5.1", "1.2.5.1+build.42"));
+        assert!(is_newer("1.2.5.1-rc.2", "1.2.5.1-rc.1+build.42"));
+        assert!(!is_newer("1.2.5.1-rc.1+build.42", "1.2.5.1-rc.1"));
+        assert!(!is_newer("1.2.5", "1.2.5+build-1"));
+        assert!(!is_newer("1.2.5+build-1", "1.2.5"));
+        assert!(is_newer("1.2.5+build-1", "1.2.5-alpha"));
+    }
+
+    #[test]
+    fn version_override_falls_back_when_unset_or_invalid() {
+        let pkg = env!("CARGO_PKG_VERSION");
+        assert_eq!(super::version_or_default(None), pkg);
+        assert_eq!(super::version_or_default(Some("")), pkg);
+        assert_eq!(super::version_or_default(Some("   ")), pkg);
+        assert_eq!(super::version_or_default(Some("dev")), pkg);
+        assert_eq!(super::version_or_default(Some("v")), pkg);
+        assert_eq!(super::version_or_default(Some("1.2.5.1")), "1.2.5.1");
+        assert_eq!(super::version_or_default(Some(" v1.2.5.1 ")), "1.2.5.1");
+        assert_eq!(super::version_or_default(Some("1.2.5.1-rc.1")), "1.2.5.1-rc.1");
     }
 
     #[test]
